@@ -24,20 +24,29 @@ if (isset($_GET['api'])) {
         if ($api === 'save' && $_SERVER['REQUEST_METHOD'] === 'POST') {
             $input = json_decode(file_get_contents('php://input'), true) ?: $_POST;
             $id = !empty($input['id']) ? (string) $input['id'] : null;
+            $prev = $id ? findTunnel($id) : null;
             $wasRunning = false;
-            if ($id) {
-                $prev = findTunnel($id);
-                if ($prev) {
-                    $rt = getTunnelRuntime($prev);
-                    $wasRunning = ($rt['status'] !== 'stopped');
-                }
+            if ($prev) {
+                $rt = getTunnelRuntime($prev);
+                $wasRunning = ($rt['status'] !== 'stopped');
             }
             $saved = sanitizeTunnelInput($input, $id);
-            if ($wasRunning) {
-                startTunnel($saved['id']);
+            $needsRestart = false;
+            if ($wasRunning && $prev) {
+                $needsRestart = (
+                    $prev['ssh_host'] !== $saved['ssh_host'] ||
+                    (int) $prev['ssh_port'] !== (int) $saved['ssh_port'] ||
+                    $prev['ssh_user'] !== $saved['ssh_user'] ||
+                    $prev['ssh_pass'] !== $saved['ssh_pass'] ||
+                    $prev['listen_host'] !== $saved['listen_host'] ||
+                    (int) $prev['listen_port'] !== (int) $saved['listen_port']
+                );
+                if ($needsRestart) {
+                    startTunnel($saved['id']);
+                }
             }
             unset($saved['ssh_pass']);
-            echo json_encode(['ok' => true, 'tunnel' => $saved, 'restarted' => $wasRunning]);
+            echo json_encode(['ok' => true, 'tunnel' => $saved, 'restarted' => $needsRestart]);
             exit;
         }
 

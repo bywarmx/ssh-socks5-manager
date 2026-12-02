@@ -365,16 +365,32 @@ function killPidTree(?int $pid): void
     if (!$pid || !isPidAlive($pid)) {
         return;
     }
-    @exec('pkill -TERM -P ' . (int) $pid . ' >/dev/null 2>&1');
-    @posix_kill($pid, SIGTERM);
-    for ($i = 0; $i < 10; $i++) {
-        if (!isPidAlive($pid)) {
+    $children = [];
+    @exec('pgrep -P ' . (int) $pid . ' 2>/dev/null', $children);
+    $allPids = array_unique(array_filter(array_map('intval', array_merge([$pid], $children)), fn($p) => $p > 0));
+
+    $sigTerm = defined('SIGTERM') ? SIGTERM : 15;
+    $sigKill = defined('SIGKILL') ? SIGKILL : 9;
+
+    foreach ($allPids as $p) {
+        @posix_kill($p, $sigTerm);
+    }
+    for ($i = 0; $i < 15; $i++) {
+        $anyAlive = false;
+        foreach ($allPids as $p) {
+            if (isPidAlive($p)) {
+                $anyAlive = true;
+                break;
+            }
+        }
+        if (!$anyAlive) {
             return;
         }
         usleep(100_000);
     }
-    @exec('pkill -KILL -P ' . (int) $pid . ' >/dev/null 2>&1');
-    @posix_kill($pid, SIGKILL);
+    foreach ($allPids as $p) {
+        @posix_kill($p, $sigKill);
+    }
 }
 
 function stopTunnel(string $id): void
@@ -400,6 +416,10 @@ function startTunnel(string $id): void
     }
 
     stopTunnel($id);
+    $freeDeadline = microtime(true) + 1.5;
+    while (microtime(true) < $freeDeadline && isPortListening($tunnel['listen_host'], (int) $tunnel['listen_port'])) {
+        usleep(100_000);
+    }
     if (isPortListening($tunnel['listen_host'], (int) $tunnel['listen_port'])) {
         throw new RuntimeException("El puerto {$tunnel['listen_host']}:{$tunnel['listen_port']} ya está ocupado por otro proceso");
     }
