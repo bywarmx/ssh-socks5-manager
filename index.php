@@ -130,11 +130,14 @@ if (isset($_GET['api'])) {
 <style>
   :root {
     --bg: #0b1120;
-    --surface: #111827;
-    --surface2: #1e293b;
+    --surface: rgba(17, 24, 39, 0.86);
+    --surface-solid: #111827;
+    --surface-hover: #1e293b;
     --border: #273549;
+    --border-strong: #3b4d68;
     --text: #e2e8f0;
     --muted: #94a3b8;
+    --subtle: #cbd5e1;
     --accent: #38bdf8;
     --accent-hover: #0ea5e9;
     --green: #22c55e;
@@ -145,175 +148,190 @@ if (isset($_GET['api'])) {
   * { box-sizing: border-box; }
   body {
     margin: 0;
-    font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-    background: radial-gradient(circle at top right, #172554 0%, var(--bg) 45%);
+    font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+    background: radial-gradient(circle at top right, #172554 0%, var(--bg) 50%);
     color: var(--text);
     min-height: 100vh;
+    -webkit-font-smoothing: antialiased;
   }
-  .container { max-width: 1180px; margin: 0 auto; padding: 28px 20px 60px; }
+  .container { max-width: 900px; margin: 0 auto; padding: 36px 20px 72px; }
   .header {
-    display: flex; flex-wrap: wrap; gap: 16px;
+    display: flex; flex-wrap: wrap; gap: 14px;
     align-items: center; justify-content: space-between;
     margin-bottom: 24px;
+    padding-bottom: 18px;
+    border-bottom: 1px solid rgba(56, 189, 248, 0.14);
   }
-  .title-wrap h1 { margin: 0; font-size: 1.5rem; letter-spacing: -0.02em; display: flex; align-items: center; gap: 10px; }
-  .title-wrap p { margin: 4px 0 0; color: var(--muted); font-size: 0.9rem; }
-  .stats {
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-    gap: 14px; margin-bottom: 24px;
+  .title-wrap { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+  .title-wrap h1 { margin: 0; font-size: 1.25rem; font-weight: 700; letter-spacing: -0.02em; }
+  .summary-pill {
+    font-size: 0.8rem; color: var(--muted);
+    display: inline-flex; align-items: center; gap: 8px;
   }
-  .stat-card {
-    background: rgba(17, 24, 39, 0.85);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 16px 18px;
-  }
-  .stat-label { color: var(--muted); font-size: 0.8rem; text-transform: uppercase; letter-spacing: .06em; }
-  .stat-val { font-size: 1.65rem; font-weight: 700; margin-top: 6px; }
+  .summary-pill b { color: var(--accent); font-weight: 600; }
+
   .btn {
     border: 1px solid var(--border);
-    background: var(--surface2);
-    color: var(--text);
-    padding: 8px 14px;
+    background: transparent;
+    color: var(--subtle);
+    height: 32px;
+    padding: 0 12px;
     border-radius: 8px;
-    font-size: 0.85rem;
-    font-weight: 600;
+    font-size: 0.8rem;
+    font-weight: 500;
     cursor: pointer;
-    display: inline-flex; align-items: center; gap: 6px;
-    transition: .15s ease;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    transition: background .14s ease, color .14s ease, border-color .14s ease;
   }
-  .btn:hover { background: #293548; border-color: #3b4d68; }
-  .btn:disabled { opacity: .5; cursor: not-allowed; }
-  .btn-primary { background: var(--accent); color: #082f49; border-color: transparent; }
-  .btn-primary:hover { background: var(--accent-hover); }
-  .btn-success { background: rgba(34,197,94,.16); color: #4ade80; border-color: rgba(34,197,94,.35); }
-  .btn-success:hover { background: rgba(34,197,94,.26); }
-  .btn-danger { background: rgba(239,68,68,.15); color: #f87171; border-color: rgba(239,68,68,.35); }
-  .btn-danger:hover { background: rgba(239,68,68,.25); }
-  .btn-amber { background: rgba(245,158,11,.15); color: #fbbf24; border-color: rgba(245,158,11,.35); }
-  .btn-sm { padding: 6px 10px; font-size: 0.78rem; }
+  .btn:hover { background: var(--surface-hover); color: var(--text); border-color: var(--border-strong); }
+  .btn:disabled { opacity: .35; cursor: not-allowed; }
+  .btn-primary { background: var(--accent); color: #082f49; border-color: transparent; font-weight: 600; }
+  .btn-primary:hover { background: var(--accent-hover); color: #082f49; border-color: transparent; }
+  .btn-sm { height: 28px; padding: 0 11px; font-size: 0.76rem; }
+  .btn-icon {
+    width: 28px; height: 28px; padding: 0;
+    border-color: transparent; background: transparent; color: var(--muted);
+  }
+  .btn-icon:hover { background: var(--surface-hover); color: var(--accent); border-color: var(--border); }
+  .btn-icon.danger:hover { color: #f87171; border-color: rgba(239,68,68,.35); background: rgba(239,68,68,.1); }
+  .btn-toggle-start { color: #4ade80; border-color: rgba(34,197,94,.28); background: rgba(34,197,94,.08); }
+  .btn-toggle-start:hover { background: rgba(34,197,94,.16); border-color: rgba(34,197,94,.5); color: #86efac; }
+  .btn-toggle-stop { color: var(--subtle); border-color: var(--border); background: transparent; }
+  .btn-toggle-stop:hover { color: #f87171; border-color: rgba(239,68,68,.38); background: rgba(239,68,68,.1); }
 
-  .grid { display: grid; gap: 16px; }
+  .grid { display: flex; flex-direction: column; gap: 12px; }
   .tunnel-card {
-    background: rgba(17, 24, 39, 0.9);
+    background: var(--surface);
+    backdrop-filter: blur(8px);
     border: 1px solid var(--border);
     border-radius: var(--radius);
-    padding: 18px 20px;
-    display: flex; flex-direction: column; gap: 14px;
+    padding: 15px 18px;
+    transition: border-color .15s ease, box-shadow .15s ease;
   }
+  .tunnel-card:hover { border-color: var(--border-strong); box-shadow: 0 8px 28px rgba(2, 6, 23, 0.35); }
   .tunnel-top {
     display: flex; flex-wrap: wrap; gap: 12px;
-    align-items: flex-start; justify-content: space-between;
+    align-items: center; justify-content: space-between;
   }
-  .tunnel-name { font-size: 1.1rem; font-weight: 700; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .tunnel-info { min-width: 0; flex: 1; }
+  .tunnel-name {
+    font-size: 0.96rem; font-weight: 600; letter-spacing: -0.01em;
+    display: flex; align-items: center; gap: 9px; flex-wrap: wrap;
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+  .dot-running { background: var(--green); box-shadow: 0 0 8px var(--green); }
+  .dot-connecting { background: var(--amber); box-shadow: 0 0 8px var(--amber); }
+  .dot-stopped { background: #475569; }
+
+  .uri-chip {
+    display: inline-flex; align-items: center; gap: 5px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.75rem; font-weight: 500;
+    color: var(--accent); background: rgba(56, 189, 248, 0.08);
+    border: 1px solid rgba(56, 189, 248, 0.22);
+    padding: 2px 8px; border-radius: 6px;
+    cursor: pointer; transition: .14s ease;
+  }
+  .uri-chip:hover { color: #bae6fd; border-color: rgba(56, 189, 248, 0.45); background: rgba(56, 189, 248, 0.14); }
+  .uptime-tag { font-size: 0.72rem; color: var(--muted); font-weight: 400; }
+
   .tunnel-meta {
-    display: flex; flex-wrap: wrap; gap: 18px;
-    font-size: 0.86rem; color: var(--muted);
-    margin-top: 6px;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+    font-size: 0.78rem; color: var(--muted);
+    margin-top: 6px; padding-left: 17px;
   }
-  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: #cbd5e1; }
-  .badge {
-    display: inline-flex; align-items: center; gap: 6px;
-    padding: 3px 10px; border-radius: 999px; font-size: 0.74rem; font-weight: 700;
-    letter-spacing: .04em;
-  }
-  .dot { width: 8px; height: 8px; border-radius: 50%; }
-  .badge-running { background: rgba(34,197,94,.16); color: #4ade80; border: 1px solid rgba(34,197,94,.35); }
-  .badge-running .dot { background: var(--green); box-shadow: 0 0 8px var(--green); }
-  .badge-connecting { background: rgba(245,158,11,.16); color: #fbbf24; border: 1px solid rgba(245,158,11,.35); }
-  .badge-connecting .dot { background: var(--amber); }
-  .badge-stopped { background: rgba(148,163,184,.12); color: var(--muted); border: 1px solid var(--border); }
-  .badge-stopped .dot { background: #64748b; }
-  .tag {
-    background: var(--surface2); border: 1px solid var(--border);
-    padding: 2px 8px; border-radius: 6px; font-size: 0.75rem; color: var(--muted);
-  }
-  .actions { display: flex; flex-wrap: wrap; gap: 8px; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--subtle); }
+  .sep { color: #334155; }
+  .actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
   .last-log {
-    background: #090d16; border: 1px solid #1e293b;
-    border-radius: 8px; padding: 8px 12px;
-    font-size: 0.78rem; color: #94a3b8;
+    margin-top: 10px; padding-top: 8px; padding-left: 17px;
+    border-top: 1px solid rgba(39, 53, 73, 0.6);
+    font-size: 0.73rem; color: #64748b;
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
   .empty {
-    text-align: center; padding: 50px 20px;
-    border: 1px dashed var(--border); border-radius: var(--radius); color: var(--muted);
+    text-align: center; padding: 48px 20px;
+    border: 1px dashed var(--border); border-radius: var(--radius);
+    color: var(--muted); font-size: 0.86rem;
   }
 
   /* Modals */
   .backdrop {
     position: fixed; inset: 0; background: rgba(2, 6, 23, 0.78);
-    backdrop-filter: blur(4px);
+    backdrop-filter: blur(5px);
     display: none; align-items: center; justify-content: center;
     padding: 18px; z-index: 50;
   }
   .backdrop.open { display: flex; }
   .modal {
-    background: var(--surface); border: 1px solid var(--border);
-    border-radius: 14px; width: 100%; max-width: 620px;
+    background: var(--surface-solid); border: 1px solid var(--border);
+    border-radius: 14px; width: 100%; max-width: 560px;
     max-height: 90vh; overflow-y: auto;
     padding: 22px; box-shadow: 0 25px 60px rgba(0,0,0,.6);
   }
   .modal-hdr { display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px; }
-  .modal-hdr h2 { margin: 0; font-size: 1.15rem; }
-  .close-btn { background: none; border: none; color: var(--muted); font-size: 1.4rem; cursor: pointer; }
+  .modal-hdr h2 { margin: 0; font-size: 1.05rem; font-weight: 600; }
+  .close-btn {
+    background: none; border: none; color: var(--muted);
+    font-size: 1.25rem; cursor: pointer; line-height: 1; padding: 4px;
+  }
+  .close-btn:hover { color: var(--text); }
   .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
   .full { grid-column: 1 / -1; }
-  label { display: block; font-size: 0.8rem; color: var(--muted); margin-bottom: 5px; }
+  label { display: block; font-size: 0.76rem; color: var(--muted); margin-bottom: 5px; }
   input[type="text"], input[type="number"], input[type="password"], textarea {
     width: 100%; background: #090d16; border: 1px solid var(--border);
-    color: var(--text); border-radius: 8px; padding: 9px 11px;
-    font-size: 0.9rem; outline: none;
+    color: var(--text); border-radius: 8px; padding: 8px 10px;
+    font-size: 0.86rem; outline: none; transition: border-color .14s;
   }
   input:focus, textarea:focus { border-color: var(--accent); }
-  .preset-row { display: flex; gap: 6px; margin-top: 5px; }
-  .preset { font-size: 0.72rem; padding: 2px 7px; border-radius: 5px; background: var(--surface2); border: 1px solid var(--border); color: var(--muted); cursor: pointer; }
+  .preset-row { display: flex; gap: 6px; margin-top: 6px; flex-wrap: wrap; }
+  .preset {
+    font-size: 0.71rem; padding: 2px 7px; border-radius: 5px;
+    background: var(--surface-hover); border: 1px solid var(--border); color: var(--muted); cursor: pointer;
+  }
   .preset:hover { color: var(--text); border-color: var(--accent); }
-  .check-row { display: flex; align-items: center; gap: 8px; padding-top: 6px; }
-  .check-row label { margin: 0; color: var(--text); font-size: 0.86rem; cursor: pointer; }
-  .modal-ftr { display: flex; justify-content: flex-end; gap: 10px; margin-top: 18px; }
+  .check-row { display: flex; align-items: center; gap: 8px; padding-top: 4px; }
+  .check-row label { margin: 0; color: var(--subtle); font-size: 0.8rem; cursor: pointer; }
+  .modal-ftr { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
   pre.codebox {
     background: #070b14; border: 1px solid var(--border);
-    border-radius: 8px; padding: 12px; font-size: 0.8rem;
-    overflow-x: auto; max-height: 260px; color: #cbd5e1;
-    margin: 6px 0 14px;
+    border-radius: 8px; padding: 12px; font-size: 0.78rem;
+    overflow-x: auto; max-height: 260px; color: var(--subtle);
+    margin: 6px 0 14px; line-height: 1.45;
   }
   .toast {
     position: fixed; bottom: 20px; right: 20px; z-index: 100;
-    background: var(--surface2); border: 1px solid var(--border);
-    color: var(--text); padding: 11px 16px; border-radius: 10px;
-    font-size: 0.86rem; box-shadow: 0 10px 30px rgba(0,0,0,.45);
+    background: var(--surface-hover); border: 1px solid var(--border-strong);
+    color: var(--text); padding: 10px 15px; border-radius: 10px;
+    font-size: 0.82rem; box-shadow: 0 10px 30px rgba(0,0,0,.45);
     display: none;
   }
   .toast.show { display: block; }
-  @media (max-width: 640px) { .form-grid { grid-template-columns: 1fr; } }
+  @media (max-width: 640px) {
+    .form-grid { grid-template-columns: 1fr; }
+    .tunnel-top { flex-direction: column; align-items: stretch; }
+    .actions { justify-content: flex-start; padding-left: 16px; }
+  }
 </style>
 </head>
 <body>
 <div class="container">
   <div class="header">
     <div class="title-wrap">
-      <h1>Puente SOCKS5 Persistente <span class="tag">SSH -D</span></h1>
-      <p>Crea, edita, inicia y prueba túneles SOCKS5 persistentes para peticiones <code>curl</code> en PHP.</p>
+      <h1>SSH SOCKS5</h1>
+      <span class="summary-pill">
+        <span><b id="stat-running">0</b> activos</span>
+        <span class="sep">·</span>
+        <span><b id="stat-total">0</b> total</span>
+        <span id="stat-stopped" style="display:none">0</span>
+      </span>
     </div>
-    <div style="display:flex; gap:10px;">
-      <button class="btn" onclick="refreshList()">↻ Actualizar</button>
-      <button class="btn btn-primary" onclick="openFormModal()">+ Nuevo Túnel</button>
-    </div>
-  </div>
-
-  <div class="stats">
-    <div class="stat-card">
-      <div class="stat-label">Túneles Configurados</div>
-      <div class="stat-val" id="stat-total">0</div>
-    </div>
-    <div class="stat-card">
-      <div class="stat-label">Activos / Escuchando</div>
-      <div class="stat-val" id="stat-running" style="color:var(--green)">0</div>
-    </div>
-    <div class="stat-card">
-      <div class="stat-label">Detenidos</div>
-      <div class="stat-val" id="stat-stopped" style="color:var(--muted)">0</div>
+    <div style="display:flex; gap:6px; align-items:center;">
+      <button class="btn btn-icon" onclick="refreshList()" title="Actualizar">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+      </button>
+      <button class="btn btn-primary btn-sm" onclick="openFormModal()">+ Nuevo</button>
     </div>
   </div>
 
@@ -487,44 +505,59 @@ function renderTunnels(list) {
   document.getElementById('stat-stopped').textContent = stopped;
 
   if (!list.length) {
-    wrap.innerHTML = `<div class="empty">No hay túneles configurados. Pulsa <b>+ Nuevo Túnel</b> para crear uno.</div>`;
+    wrap.innerHTML = `<div class="empty">No hay túneles configurados. Pulsa <b>+ Nuevo</b> para crear uno.</div>`;
     return;
   }
 
   wrap.innerHTML = list.map(t => {
     const st = t.runtime.status;
-    const badgeCls = st === 'running' ? 'badge-running' : (st === 'connecting' ? 'badge-connecting' : 'badge-stopped');
-    const label = st === 'running' ? 'ACTIVO' : (st === 'connecting' ? 'CONECTANDO...' : 'DETENIDO');
+    const dotCls = st === 'running' ? 'dot-running' : (st === 'connecting' ? 'dot-connecting' : 'dot-stopped');
+    const stTitle = st === 'running' ? 'Activo' : (st === 'connecting' ? 'Conectando...' : 'Detenido');
     const isBusy = st !== 'stopped';
+    const uri = `socks5://${t.listen_host}:${t.listen_port}`;
 
     return `
       <div class="tunnel-card">
         <div class="tunnel-top">
-          <div>
+          <div class="tunnel-info">
             <div class="tunnel-name">
+              <span class="dot ${dotCls}" title="${stTitle}"></span>
               <span>${esc(t.name)}</span>
-              <span class="badge ${badgeCls}"><span class="dot"></span>${label}</span>
-              ${t.auto_reconnect ? '<span class="tag">Auto-reconexión</span>' : ''}
-              ${t.runtime.uptime ? `<span class="tag">Uptime: ${esc(t.runtime.uptime)}</span>` : ''}
+              <button class="uri-chip" onclick="copyRaw('${esc(uri)}')" title="Copiar ${esc(uri)}">
+                <span>${esc(uri)}</span>
+                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+              </button>
+              ${t.runtime.uptime ? `<span class="uptime-tag">${esc(t.runtime.uptime)}</span>` : ''}
             </div>
             <div class="tunnel-meta">
-              <span>SOCKS5 Local: <span class="mono">${esc(t.listen_host)}:${esc(t.listen_port)}</span></span>
-              <span>SSH: <span class="mono">${esc(t.ssh_user)}@${esc(t.ssh_host)}:${esc(t.ssh_port)}</span></span>
-              ${t.runtime.ssh_pid ? `<span>PID: <span class="mono">${t.runtime.ssh_pid}</span></span>` : ''}
+              <span class="mono">${esc(t.ssh_user)}@${esc(t.ssh_host)}:${esc(t.ssh_port)}</span>
+              ${t.runtime.ssh_pid ? `<span class="sep">·</span><span>PID <span class="mono">${t.runtime.ssh_pid}</span></span>` : ''}
+              ${t.notes ? `<span class="sep">·</span><span>${esc(t.notes)}</span>` : ''}
             </div>
-            ${t.notes ? `<div style="margin-top:6px; font-size:0.82rem; color:var(--muted);">${esc(t.notes)}</div>` : ''}
           </div>
           <div class="actions">
             ${isBusy
-              ? `<button class="btn btn-danger btn-sm" onclick="doAction('${esc(t.id)}','stop')">■ Detener</button>
-                 <button class="btn btn-amber btn-sm" onclick="doAction('${esc(t.id)}','restart')">↻ Reiniciar</button>`
-              : `<button class="btn btn-success btn-sm" onclick="doAction('${esc(t.id)}','start')">▶ Iniciar</button>`
+              ? `<button class="btn btn-sm btn-toggle-stop" onclick="doAction('${esc(t.id)}','stop')">Detener</button>
+                 <button class="btn btn-icon" onclick="doAction('${esc(t.id)}','restart')" title="Reiniciar">
+                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+                 </button>`
+              : `<button class="btn btn-sm btn-toggle-start" onclick="doAction('${esc(t.id)}','start')">Iniciar</button>`
             }
-            <button class="btn btn-sm" onclick="openTestModal('${esc(t.id)}')" ${t.runtime.port_open ? '' : 'disabled'}>⚡ Probar cURL</button>
-            <button class="btn btn-sm" onclick="openFormModal('${esc(t.id)}')">✎ Editar</button>
-            <button class="btn btn-sm" onclick="openLogsModal('${esc(t.id)}')">≡ Logs</button>
-            <button class="btn btn-sm" onclick="openExportModal('${esc(t.id)}')">&lt;/&gt; PHP / Unit</button>
-            <button class="btn btn-danger btn-sm" onclick="deleteTunnel('${esc(t.id)}','${esc(t.name)}')">✕</button>
+            <button class="btn btn-icon" onclick="openTestModal('${esc(t.id)}')" ${t.runtime.port_open ? '' : 'disabled'} title="Probar cURL">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+            </button>
+            <button class="btn btn-icon" onclick="openFormModal('${esc(t.id)}')" title="Editar">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+            </button>
+            <button class="btn btn-icon" onclick="openLogsModal('${esc(t.id)}')" title="Logs">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+            </button>
+            <button class="btn btn-icon" onclick="openExportModal('${esc(t.id)}')" title="Código PHP / Systemd">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+            </button>
+            <button class="btn btn-icon danger" onclick="deleteTunnel('${esc(t.id)}','${esc(t.name)}')" title="Eliminar">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
+            </button>
           </div>
         </div>
         ${t.runtime.last_log ? `<div class="last-log mono">${esc(t.runtime.last_log)}</div>` : ''}
@@ -639,9 +672,9 @@ async function runTest() {
     const r = data.result;
     document.getElementById('test-output').style.display = 'block';
     document.getElementById('test-badges').innerHTML = `
-      <span class="badge ${r.ok ? 'badge-running' : 'badge-stopped'}">HTTP ${r.http_code}</span>
-      <span class="tag">Latencia: ${r.latency_ms} ms</span>
-      ${r.error ? `<span class="tag" style="color:#f87171">${esc(r.error)}</span>` : ''}
+      <span class="uri-chip" style="cursor:default"><span class="dot ${r.ok ? 'dot-running' : 'dot-stopped'}"></span>HTTP ${r.http_code}</span>
+      <span class="uri-chip" style="cursor:default">${r.latency_ms} ms</span>
+      ${r.error ? `<span class="uri-chip" style="cursor:default; color:#f87171">${esc(r.error)}</span>` : ''}
     `;
     document.getElementById('test-body').textContent = r.body || '(sin respuesta)';
   } catch (e) {
@@ -682,9 +715,28 @@ async function openExportModal(id) {
   }
 }
 
+function copyRaw(text, label = 'Copiado: ' + text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(text).then(() => toast(label)).catch(() => fallbackCopy(text, label));
+  } else {
+    fallbackCopy(text, label);
+  }
+}
+
+function fallbackCopy(text, label) {
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  document.execCommand('copy');
+  ta.remove();
+  toast(label);
+}
+
 function copyText(elId) {
-  const text = document.getElementById(elId).textContent;
-  navigator.clipboard.writeText(text).then(() => toast('Copiado al portapapeles'));
+  copyRaw(document.getElementById(elId).textContent, 'Copiado al portapapeles');
 }
 
 refreshList();
