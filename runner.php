@@ -1,0 +1,173 @@
+<?php
+
+if (PHP_SAPI !== 'cli') {
+    http_response_code(403);
+    exit;
+}
+
+require __DIR__ . '/lib.php';
+
+$id = $argv[1] ?? '';
+if ($id === '') {
+    exit(1);
+}
+
+$myPid = getmypid();
+writePidFile(runnerPidFile($id), $myPid);
+
+$shouldQuit = false;
+$activeProc = null;
+$activePid  = null;
+
+if (function_exists('pcntl_async_signals')) {
+    pcntl_async_signals(true);
+    $handler = function () use (&$shouldQuit, &$activeProc, &$activePid) {
+        $shouldQuit = true;
+        if ($activePid) {
+            killPidTree($activePid);
+        }
+    };
+    pcntl_signal(SIGTERM, $handler);
+    pcntl_signal(SIGINT, $handler);
+}
+
+try {
+    while (!$shouldQuit) {
+        $currentOwner = readPidFile(runnerPidFile($id));
+        if ($currentOwner !== $myPid) {
+            break;
+        }
+
+        $tunnel = findTunnel($id);
+        if (!$tunnel || ($tunnel['desired_state'] ?? '') !== 'running') {
+            break;
+        }
+
+        $cmd = [
+            '/usr/bin/sshpass', '-e',
+            '/usr/bin/ssh', '-N',
+            '-D', $tunnel['listen_host'] . ':' . $tunnel['listen_port'],
+            '-p', (string) $tunnel['ssh_port'],
+            '-o', 'StrictHostKeyChecking=no',
+            '-o', 'UserKnownHostsFile=/dev/null',
+            '-o', 'LogLevel=ERROR',
+            '-o', 'ExitOnForwardFailure=yes',
+            '-o', 'ServerAliveInterval=15',
+            '-o', 'ServerAliveCountMax=3',
+            '-o', 'ConnectTimeout=10',
+            $tunnel['ssh_user'] . '@' . $tunnel['ssh_host'],
+        ];
+
+        $env = array_merge($_ENV, getenv() ?: [], ['SSHPASS' => $tunnel['ssh_pass']]);
+        $descriptors = [
+            0 => ['file', '/dev/null', 'r'],
+            1 => ['file', '/dev/null', 'w'],
+            2 => ['pipe', 'w'],
+        ];
+
+        $proc = proc_open($cmd, $descriptors, $pipes, null, $env);
+        if (!is_resource($proc)) {
+            appendTunnelLog($id, 'Error: no se pudo ejecutar sshpass/ssh.');
+            break;
+        }
+
+        $activeProc = $proc;
+        $status = proc_get_status($proc);
+        $activePid = $status['pid'] ?? null;
+        if ($activePid) {
+            writePidFile(sshPidFile($id), $activePid);
+        }
+
+        stream_set_blocking($pipes[2], false);
+        $stderrBuf = '';
+        $announcedReady = false;
+
+        while (!$shouldQuit) {
+            $owner = readPidFile(runnerPidFile($id));
+            $latest = findTunnel($id);
+            if ($owner !== $myPid || !$latest || ($latest['desired_state'] ?? '') !== 'running') {
+                $shouldQuit = true;
+                killPidTree($activePid);
+                break;
+            }
+
+            // Leer stderr sin bloquear
+            while (($chunk = fread($pipes[2], 4096)) !== false && $chunk !== '') {
+                $stderrBuf .= $chunk;
+            }
+            while (($nl = strpos($stderrBuf, "\n")) !== false) {
+                $line = trim(substr($stderrBuf, 0, $nl));
+                $stderrBuf = substr($stderrBuf, $nl + 1);
+                if ($line !== '') {
+                    appendTunnelLog($id, 'SSH: ' . $line);
+                }
+            }
+
+            if (!$announcedReady && isPortListening($tunnel['listen_host'], (int) $tunnel['listen_port'])) {
+                $announcedReady = true;
+                appendTunnelLog($id, "Túnel SOCKS5 activo en {$tunnel['listen_host']}:{$tunnel['listen_port']}");
+            }
+
+            $st = proc_get_status($proc);
+            if (!$st['running']) {
+                $exitCode = $st['exitcode'];
+                break;
+            }
+
+            usleep(250_000);
+        }
+
+        // Vaciar cualquier línea restante en stderr
+        while (($chunk = fread($pipes[2], 4096)) !== false && $chunk !== '') {
+            $stderrBuf .= $chunk;
+        }
+        if (trim($stderrBuf) !== '') {
+            foreach (explode("\n", trim($stderrBuf)) as $line) {
+                if (trim($line) !== '') {
+                    appendTunnelLog($id, 'SSH: ' . trim($line));
+                }
+            }
+        }
+
+        fclose($pipes[2]);
+        $closeCode = proc_close($proc);
+        $finalCode = isset($exitCode) ? $exitCode : $closeCode;
+        unset($exitCode);
+        $activeProc = null;
+        $activePid = null;
+        clearPidFile(sshPidFile($id));
+
+        if ($shouldQuit) {
+            break;
+        }
+
+        $latest = findTunnel($id);
+        if (!$latest || ($latest['desired_state'] ?? '') !== 'running') {
+            break;
+        }
+
+        if (empty($latest['auto_reconnect'])) {
+            appendTunnelLog($id, "Conexión cerrada (código {$finalCode}). Auto-reconexión desactivada.");
+            setDesiredState($id, 'stopped');
+            break;
+        }
+
+        appendTunnelLog($id, "Conexión caída (código {$finalCode}). Reintentando en 3s...");
+        for ($i = 0; $i < 15; $i++) {
+            $latest = findTunnel($id);
+            if ($shouldQuit || !$latest || ($latest['desired_state'] ?? '') !== 'running' || readPidFile(runnerPidFile($id)) !== $myPid) {
+                $shouldQuit = true;
+                break;
+            }
+            usleep(200_000);
+        }
+    }
+} finally {
+    if ($activePid) {
+        killPidTree($activePid);
+    }
+    clearPidFile(sshPidFile($id));
+    if (readPidFile(runnerPidFile($id)) === $myPid) {
+        clearPidFile(runnerPidFile($id));
+    }
+}

@@ -1,0 +1,12 @@
+# Runtime data, credentials, PIDs, locks & logs
+data/*
+!data/index.php
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*.bak
+.idea/
+.vscode/
