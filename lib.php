@@ -7,7 +7,10 @@ if (PHP_SAPI !== 'cli' && realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === __FILE
 
 const SOCKS_DATA_DIR = __DIR__ . '/data';
 const SOCKS_DB_FILE  = SOCKS_DATA_DIR . '/tunnels.db.php';
+const SOCKS_AUTH_FILE = SOCKS_DATA_DIR . '/auth.db.php';
 const SOCKS_LOCK_FILE = SOCKS_DATA_DIR . '/tunnels.lock';
+const SOCKS_XRAY_BIN  = __DIR__ . '/bin/xray';
+const SOCKS_DEFAULT_PASS = '123';
 const SOCKS_PHP_GUARD = "<?php http_response_code(403); exit; ?>\n";
 
 function ensureDataDir(): void
@@ -63,6 +66,81 @@ function writeDbRaw(array $tunnels): void
     file_put_contents($tmp, $payload, LOCK_EX);
     chmod($tmp, 0660);
     rename($tmp, SOCKS_DB_FILE);
+}
+
+function writeAuthConfig(array $cfg): void
+{
+    ensureDataDir();
+    $payload = SOCKS_PHP_GUARD . json_encode($cfg, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE);
+    $tmp = SOCKS_AUTH_FILE . '.tmp.' . getmypid();
+    file_put_contents($tmp, $payload, LOCK_EX);
+    chmod($tmp, 0660);
+    rename($tmp, SOCKS_AUTH_FILE);
+}
+
+function readAuthConfig(): array
+{
+    return withDbLock(function () {
+        if (file_exists(SOCKS_AUTH_FILE)) {
+            $content = @file_get_contents(SOCKS_AUTH_FILE);
+            if ($content !== false) {
+                $pos = strpos($content, "\n");
+                $json = $pos !== false ? substr($content, $pos + 1) : $content;
+                $data = json_decode($json, true);
+                if (is_array($data) && !empty($data['password_hash'])) {
+                    return $data;
+                }
+            }
+        }
+        $cfg = [
+            'password_hash' => password_hash(SOCKS_DEFAULT_PASS, PASSWORD_DEFAULT),
+            'updated_at'    => date('c'),
+        ];
+        writeAuthConfig($cfg);
+        return $cfg;
+    });
+}
+
+function verifyPanelPassword(string $password): bool
+{
+    $cfg = readAuthConfig();
+    return password_verify($password, (string) ($cfg['password_hash'] ?? ''));
+}
+
+function changePanelPassword(string $currentPassword, string $newPassword): void
+{
+    if (!verifyPanelPassword($currentPassword)) {
+        throw new InvalidArgumentException('La contraseña actual es incorrecta');
+    }
+    if ($newPassword === '') {
+        throw new InvalidArgumentException('La nueva contraseña no puede estar vacía');
+    }
+    withDbLock(function () use ($newPassword) {
+        writeAuthConfig([
+            'password_hash' => password_hash($newPassword, PASSWORD_DEFAULT),
+            'updated_at'    => date('c'),
+        ]);
+    });
+}
+
+function startAuthSession(): void
+{
+    if (PHP_SAPI === 'cli' || session_status() === PHP_SESSION_ACTIVE) {
+        return;
+    }
+    session_name('SOCKS_MGR_SESS');
+    session_set_cookie_params([
+        'lifetime' => 0,
+        'path'     => '/',
+        'httponly' => true,
+        'samesite' => 'Lax',
+    ]);
+    session_start();
+}
+
+function isAuthenticated(): bool
+{
+    return !empty($_SESSION['socks_auth']) && $_SESSION['socks_auth'] === true;
 }
 
 function loadTunnels(): array
@@ -248,30 +326,258 @@ function getTunnelRuntime(array $t): array
     ];
 }
 
+function fetchPeerCertSha256(string $host, int $port, string $sni): ?string
+{
+    $ctx = stream_context_create([
+        'ssl' => [
+            'peer_name'         => $sni !== '' ? $sni : $host,
+            'verify_peer'       => false,
+            'verify_peer_name'  => false,
+            'SNI_enabled'       => true,
+            'capture_peer_cert' => true,
+        ],
+    ]);
+    $fp = @stream_socket_client("tls://{$host}:{$port}", $e, $s, 5, STREAM_CLIENT_CONNECT, $ctx);
+    if (!$fp) {
+        return null;
+    }
+    $params = stream_context_get_params($fp);
+    fclose($fp);
+    $cert = $params['options']['ssl']['peer_certificate'] ?? null;
+    if (!$cert) {
+        return null;
+    }
+    $fp256 = @openssl_x509_fingerprint($cert, 'sha256');
+    return is_string($fp256) ? strtolower($fp256) : null;
+}
+
+function parseXrayUri(string $uri): array
+{
+    $uri = trim($uri);
+    if ($uri === '') {
+        throw new InvalidArgumentException('La URI Xray es obligatoria');
+    }
+
+    if (str_starts_with($uri, 'vmess://')) {
+        $b64 = substr($uri, 8);
+        $b64 = strtr($b64, '-_', '+/');
+        $pad = strlen($b64) % 4;
+        if ($pad > 0) {
+            $b64 .= str_repeat('=', 4 - $pad);
+        }
+        $json = base64_decode($b64, true);
+        $cfg = $json !== false ? json_decode($json, true) : null;
+        if (!is_array($cfg) || empty($cfg['add']) || empty($cfg['id'])) {
+            throw new InvalidArgumentException('URI vmess:// inválida');
+        }
+        $host = trim((string) $cfg['add']);
+        $port = (int) ($cfg['port'] ?? 443);
+        $net  = strtolower((string) ($cfg['net'] ?? 'tcp'));
+        $sec  = strtolower((string) ($cfg['tls'] ?? ''));
+        $sec  = $sec === 'tls' ? 'tls' : 'none';
+        $sni  = trim((string) ($cfg['sni'] ?? $cfg['host'] ?? ''));
+        return [
+            'proto'       => 'vmess',
+            'host'        => $host,
+            'port'        => $port,
+            'secret'      => trim((string) $cfg['id']),
+            'encryption'  => trim((string) ($cfg['scy'] ?? 'auto')),
+            'flow'        => '',
+            'security'    => $sec,
+            'network'     => $net,
+            'sni'         => $sni,
+            'ws_host'     => trim((string) ($cfg['host'] ?? '')),
+            'path'        => trim((string) ($cfg['path'] ?? '/')),
+            'serviceName' => trim((string) ($cfg['path'] ?? '')),
+            'fp'          => trim((string) ($cfg['fp'] ?? '')),
+            'alpn'        => trim((string) ($cfg['alpn'] ?? '')),
+            'insecure'    => !empty($cfg['allowInsecure']),
+            'pcs'         => '',
+            'vcn'         => '',
+            'pbk'         => '',
+            'sid'         => '',
+            'spx'         => '',
+            'name'        => trim((string) ($cfg['ps'] ?? '')),
+            'label'       => "{$host}:{$port} · {$net}" . ($sec !== 'none' ? " · {$sec}" : ''),
+        ];
+    }
+
+    $parts = @parse_url($uri);
+    $scheme = strtolower((string) ($parts['scheme'] ?? ''));
+    if (!$parts || !in_array($scheme, ['vless', 'trojan'], true) || empty($parts['host']) || empty($parts['user'])) {
+        throw new InvalidArgumentException('URI inválida (usa vless://, trojan:// o vmess://)');
+    }
+
+    parse_str($parts['query'] ?? '', $q);
+    $host = trim((string) $parts['host'], '[]');
+    $port = (int) ($parts['port'] ?? 443);
+    $network = strtolower(trim((string) ($q['type'] ?? 'tcp')));
+    $defaultSec = $scheme === 'trojan' ? 'tls' : 'none';
+    $security = strtolower(trim((string) ($q['security'] ?? $defaultSec)));
+    $flow = trim((string) ($q['flow'] ?? ''));
+    $insecure = (!empty($q['insecure']) && $q['insecure'] !== '0' && $q['insecure'] !== 'false')
+             || (!empty($q['allowInsecure']) && $q['allowInsecure'] !== '0' && $q['allowInsecure'] !== 'false');
+
+    $labelParts = ["{$host}:{$port}", $network];
+    if ($security !== 'none') {
+        $labelParts[] = $security;
+    }
+    if ($flow !== '') {
+        $labelParts[] = $flow;
+    }
+
+    return [
+        'proto'       => $scheme,
+        'host'        => $host,
+        'port'        => $port,
+        'secret'      => rawurldecode((string) $parts['user']),
+        'encryption'  => trim((string) ($q['encryption'] ?? 'none')) ?: 'none',
+        'flow'        => $flow,
+        'security'    => $security,
+        'network'     => $network,
+        'sni'         => trim((string) ($q['sni'] ?? '')),
+        'ws_host'     => trim((string) ($q['host'] ?? '')),
+        'path'        => rawurldecode((string) ($q['path'] ?? '/')) ?: '/',
+        'serviceName' => rawurldecode((string) ($q['serviceName'] ?? '')),
+        'fp'          => trim((string) ($q['fp'] ?? '')),
+        'alpn'        => rawurldecode((string) ($q['alpn'] ?? '')),
+        'insecure'    => $insecure,
+        'pcs'         => trim((string) ($q['pcs'] ?? $q['pinnedPeerCertSha256'] ?? '')),
+        'vcn'         => trim((string) ($q['vcn'] ?? $q['verifyPeerCertByName'] ?? '')),
+        'pbk'         => trim((string) ($q['pbk'] ?? '')),
+        'sid'         => trim((string) ($q['sid'] ?? '')),
+        'spx'         => rawurldecode((string) ($q['spx'] ?? '')),
+        'name'        => rawurldecode((string) ($parts['fragment'] ?? '')),
+        'label'       => implode(' · ', $labelParts),
+    ];
+}
+
+function buildXrayConfig(array $tunnel): array
+{
+    $p = parseXrayUri((string) ($tunnel['uri'] ?? ''));
+
+    $outbound = ['protocol' => $p['proto']];
+    if ($p['proto'] === 'vless') {
+        $user = [
+            'id'         => $p['secret'],
+            'encryption' => $p['encryption'],
+        ];
+        if ($p['flow'] !== '') {
+            $user['flow'] = $p['flow'];
+        }
+        $outbound['settings'] = [
+            'vnext' => [[
+                'address' => $p['host'],
+                'port'    => $p['port'],
+                'users'   => [$user],
+            ]],
+        ];
+    } elseif ($p['proto'] === 'trojan') {
+        $outbound['settings'] = [
+            'servers' => [[
+                'address'  => $p['host'],
+                'port'     => $p['port'],
+                'password' => $p['secret'],
+            ]],
+        ];
+    } elseif ($p['proto'] === 'vmess') {
+        $outbound['settings'] = [
+            'vnext' => [[
+                'address' => $p['host'],
+                'port'    => $p['port'],
+                'users'   => [[
+                    'id'       => $p['secret'],
+                    'security' => $p['encryption'] ?: 'auto',
+                ]],
+            ]],
+        ];
+    }
+
+    $stream = [
+        'network'  => $p['network'],
+        'security' => $p['security'],
+    ];
+
+    if ($p['network'] === 'ws') {
+        $ws = ['path' => $p['path']];
+        if ($p['ws_host'] !== '') {
+            $ws['headers'] = ['Host' => $p['ws_host']];
+        }
+        $stream['wsSettings'] = $ws;
+    } elseif ($p['network'] === 'grpc') {
+        $stream['grpcSettings'] = ['serviceName' => $p['serviceName'] ?: ltrim($p['path'], '/')];
+    } elseif ($p['network'] === 'httpupgrade') {
+        $hu = ['path' => $p['path']];
+        if ($p['ws_host'] !== '') {
+            $hu['host'] = $p['ws_host'];
+        }
+        $stream['httpupgradeSettings'] = $hu;
+    } elseif (in_array($p['network'], ['xhttp', 'splithttp'], true)) {
+        $xh = ['path' => $p['path']];
+        if ($p['ws_host'] !== '') {
+            $xh['host'] = $p['ws_host'];
+        }
+        $stream['xhttpSettings'] = $xh;
+    }
+
+    if ($p['security'] === 'tls') {
+        $tls = [
+            'serverName' => $p['sni'] !== '' ? $p['sni'] : $p['host'],
+        ];
+        if ($p['alpn'] !== '') {
+            $tls['alpn'] = array_values(array_filter(array_map('trim', explode(',', $p['alpn']))));
+        }
+        if ($p['fp'] !== '') {
+            $tls['fingerprint'] = $p['fp'];
+        }
+        if ($p['pcs'] !== '') {
+            $tls['pinnedPeerCertSha256'] = $p['pcs'];
+        } elseif ($p['vcn'] !== '') {
+            $tls['verifyPeerCertByName'] = $p['vcn'];
+        } elseif ($p['insecure']) {
+            $sha256 = fetchPeerCertSha256($p['host'], $p['port'], $tls['serverName']);
+            if ($sha256 !== null) {
+                $tls['pinnedPeerCertSha256'] = $sha256;
+            }
+        }
+        $stream['tlsSettings'] = $tls;
+    } elseif ($p['security'] === 'reality') {
+        $stream['realitySettings'] = [
+            'serverName'  => $p['sni'] !== '' ? $p['sni'] : $p['host'],
+            'fingerprint' => $p['fp'] !== '' ? $p['fp'] : 'chrome',
+            'publicKey'   => $p['pbk'],
+            'shortId'     => $p['sid'],
+            'spiderX'     => $p['spx'],
+        ];
+    }
+
+    $outbound['streamSettings'] = $stream;
+
+    return [
+        'log' => ['loglevel' => 'warning'],
+        'inbounds' => [[
+            'listen'   => $tunnel['listen_host'],
+            'port'     => (int) $tunnel['listen_port'],
+            'protocol' => 'socks',
+            'settings' => ['udp' => true],
+        ]],
+        'outbounds' => [$outbound],
+    ];
+}
+
 function sanitizeTunnelInput(array $input, ?string $existingId = null): array
 {
+    $type       = strtolower(trim((string) ($input['type'] ?? 'ssh')));
+    if (!in_array($type, ['ssh', 'xray'], true)) {
+        throw new InvalidArgumentException('Tipo de túnel inválido');
+    }
+
     $name       = trim((string) ($input['name'] ?? ''));
-    $sshHost    = trim((string) ($input['ssh_host'] ?? ''));
-    $sshPort    = (int) ($input['ssh_port'] ?? 22);
-    $sshUser    = trim((string) ($input['ssh_user'] ?? ''));
-    $sshPass    = (string) ($input['ssh_pass'] ?? '');
     $listenHost = trim((string) ($input['listen_host'] ?? '127.0.0.1'));
     $listenPort = (int) ($input['listen_port'] ?? 1080);
     $autoReconn = !empty($input['auto_reconnect']);
     $notes      = trim((string) ($input['notes'] ?? ''));
 
-    if ($name === '') {
-        $name = $sshHost;
-    }
-    if ($sshHost === '' || !preg_match('/^[a-zA-Z0-9._:-]+$/', $sshHost)) {
-        throw new InvalidArgumentException('Host SSH inválido');
-    }
-    if ($sshPort < 1 || $sshPort > 65535) {
-        throw new InvalidArgumentException('Puerto SSH inválido (1-65535)');
-    }
-    if ($sshUser === '' || preg_match('/[\r\n\0\s]/', $sshUser)) {
-        throw new InvalidArgumentException('Usuario SSH inválido');
-    }
     if ($listenHost === '' || !filter_var($listenHost, FILTER_VALIDATE_IP)) {
         throw new InvalidArgumentException('IP de escucha local inválida (ej. 127.0.0.1)');
     }
@@ -279,9 +585,34 @@ function sanitizeTunnelInput(array $input, ?string $existingId = null): array
         throw new InvalidArgumentException('Puerto local SOCKS5 inválido (1024-65535)');
     }
 
+    if ($type === 'ssh') {
+        $sshHost = trim((string) ($input['ssh_host'] ?? ''));
+        $sshPort = (int) ($input['ssh_port'] ?? 22);
+        $sshUser = trim((string) ($input['ssh_user'] ?? ''));
+        $sshPass = (string) ($input['ssh_pass'] ?? '');
+
+        if ($name === '') {
+            $name = $sshHost;
+        }
+        if ($sshHost === '' || !preg_match('/^[a-zA-Z0-9._:-]+$/', $sshHost)) {
+            throw new InvalidArgumentException('Host SSH inválido');
+        }
+        if ($sshPort < 1 || $sshPort > 65535) {
+            throw new InvalidArgumentException('Puerto SSH inválido (1-65535)');
+        }
+        if ($sshUser === '' || preg_match('/[\r\n\0\s]/', $sshUser)) {
+            throw new InvalidArgumentException('Usuario SSH inválido');
+        }
+    } else {
+        $uri = trim((string) ($input['uri'] ?? ''));
+        $parsedUri = $uri !== '' ? parseXrayUri($uri) : null;
+        if ($name === '' && $parsedUri) {
+            $name = $parsedUri['name'] !== '' ? $parsedUri['name'] : $parsedUri['host'];
+        }
+    }
+
     return withDbLock(function () use (
-        $existingId, $name, $sshHost, $sshPort, $sshUser, $sshPass,
-        $listenHost, $listenPort, $autoReconn, $notes
+        $existingId, $type, $name, $listenHost, $listenPort, $autoReconn, $notes, $input
     ) {
         $tunnels = readDbRaw();
         foreach ($tunnels as $t) {
@@ -295,18 +626,38 @@ function sanitizeTunnelInput(array $input, ?string $existingId = null): array
             $found = false;
             foreach ($tunnels as &$t) {
                 if ($t['id'] === $existingId) {
-                    $t['name']           = $name;
-                    $t['ssh_host']       = $sshHost;
-                    $t['ssh_port']       = $sshPort;
-                    $t['ssh_user']       = $sshUser;
-                    if ($sshPass !== '') {
-                        $t['ssh_pass']   = $sshPass;
-                    }
+                    $t['type']           = $type;
+                    $t['name']           = $name !== '' ? $name : ($t['name'] ?? 'Tunnel');
                     $t['listen_host']    = $listenHost;
                     $t['listen_port']    = $listenPort;
                     $t['auto_reconnect'] = $autoReconn;
                     $t['notes']          = $notes;
                     $t['updated_at']     = $now;
+
+                    if ($type === 'ssh') {
+                        $t['ssh_host'] = trim((string) ($input['ssh_host'] ?? ''));
+                        $t['ssh_port'] = (int) ($input['ssh_port'] ?? 22);
+                        $t['ssh_user'] = trim((string) ($input['ssh_user'] ?? ''));
+                        $sshPass = (string) ($input['ssh_pass'] ?? '');
+                        if ($sshPass !== '') {
+                            $t['ssh_pass'] = $sshPass;
+                        } elseif (empty($t['ssh_pass'])) {
+                            throw new InvalidArgumentException('La contraseña SSH es obligatoria');
+                        }
+                        unset($t['uri'], $t['proto'], $t['remote_label']);
+                    } else {
+                        $uri = trim((string) ($input['uri'] ?? ''));
+                        if ($uri !== '') {
+                            $p = parseXrayUri($uri);
+                            $t['uri']          = $uri;
+                            $t['proto']        = $p['proto'];
+                            $t['remote_label'] = $p['label'];
+                        } elseif (empty($t['uri'])) {
+                            throw new InvalidArgumentException('La URI Xray es obligatoria');
+                        }
+                        unset($t['ssh_host'], $t['ssh_port'], $t['ssh_user'], $t['ssh_pass']);
+                    }
+
                     $saved = $t;
                     $found = true;
                     break;
@@ -317,17 +668,11 @@ function sanitizeTunnelInput(array $input, ?string $existingId = null): array
                 throw new RuntimeException('Túnel no encontrado');
             }
         } else {
-            if ($sshPass === '') {
-                throw new InvalidArgumentException('La contraseña SSH es obligatoria');
-            }
             $id = 'tun-' . bin2hex(random_bytes(4));
             $saved = [
                 'id'             => $id,
+                'type'           => $type,
                 'name'           => $name,
-                'ssh_host'       => $sshHost,
-                'ssh_port'       => $sshPort,
-                'ssh_user'       => $sshUser,
-                'ssh_pass'       => $sshPass,
                 'listen_host'    => $listenHost,
                 'listen_port'    => $listenPort,
                 'auto_reconnect' => $autoReconn,
@@ -336,6 +681,25 @@ function sanitizeTunnelInput(array $input, ?string $existingId = null): array
                 'created_at'     => $now,
                 'updated_at'     => $now,
             ];
+            if ($type === 'ssh') {
+                $sshPass = (string) ($input['ssh_pass'] ?? '');
+                if ($sshPass === '') {
+                    throw new InvalidArgumentException('La contraseña SSH es obligatoria');
+                }
+                $saved['ssh_host'] = trim((string) ($input['ssh_host'] ?? ''));
+                $saved['ssh_port'] = (int) ($input['ssh_port'] ?? 22);
+                $saved['ssh_user'] = trim((string) ($input['ssh_user'] ?? ''));
+                $saved['ssh_pass'] = $sshPass;
+            } else {
+                $uri = trim((string) ($input['uri'] ?? ''));
+                $p = parseXrayUri($uri);
+                if ($saved['name'] === '') {
+                    $saved['name'] = $p['name'] !== '' ? $p['name'] : $p['host'];
+                }
+                $saved['uri']          = $uri;
+                $saved['proto']        = $p['proto'];
+                $saved['remote_label'] = $p['label'];
+            }
             $tunnels[] = $saved;
         }
 
@@ -415,6 +779,11 @@ function startTunnel(string $id): void
         throw new RuntimeException('Túnel no encontrado');
     }
 
+    $type = $tunnel['type'] ?? 'ssh';
+    if ($type === 'xray' && !is_executable(SOCKS_XRAY_BIN)) {
+        throw new RuntimeException('Binario Xray no encontrado en bin/xray');
+    }
+
     stopTunnel($id);
     $freeDeadline = microtime(true) + 1.5;
     while (microtime(true) < $freeDeadline && isPortListening($tunnel['listen_host'], (int) $tunnel['listen_port'])) {
@@ -425,7 +794,10 @@ function startTunnel(string $id): void
     }
 
     setDesiredState($id, 'running');
-    appendTunnelLog($id, "Iniciando puente SOCKS5 en {$tunnel['listen_host']}:{$tunnel['listen_port']} -> {$tunnel['ssh_host']}:{$tunnel['ssh_port']}...");
+    $targetDesc = $type === 'xray'
+        ? strtoupper($tunnel['proto'] ?? 'xray') . ' (' . ($tunnel['remote_label'] ?? '') . ')'
+        : "{$tunnel['ssh_host']}:{$tunnel['ssh_port']}";
+    appendTunnelLog($id, "Iniciando puente SOCKS5 en {$tunnel['listen_host']}:{$tunnel['listen_port']} -> {$targetDesc}...");
 
     $phpBin = PHP_SAPI === 'cli' ? PHP_BINARY : '/usr/bin/php';
     $runner = __DIR__ . '/runner.php';
@@ -521,6 +893,33 @@ PHP;
 function buildSystemdUnit(array $t): string
 {
     $safeName = preg_replace('/[^a-zA-Z0-9_-]/', '-', $t['id']);
+    $type = $t['type'] ?? 'ssh';
+    if ($type === 'xray') {
+        $xrayBin = SOCKS_XRAY_BIN;
+        $jsonCfg = json_encode(buildXrayConfig($t), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+        return <<<INI
+# 1. Guardar config JSON en /etc/xray-socks-{$safeName}.json:
+# {$jsonCfg}
+#
+# 2. Guardar unidad en /etc/systemd/system/xray-socks-{$safeName}.service
+# Activar: sudo systemctl daemon-reload && sudo systemctl enable --now xray-socks-{$safeName}
+
+[Unit]
+Description=Xray SOCKS5 Proxy - {$t['name']}
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart={$xrayBin} run -c /etc/xray-socks-{$safeName}.json
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+INI;
+    }
+
     $pass = str_replace("'", "'\"'\"'", $t['ssh_pass']);
     return <<<INI
 # Guardar en /etc/systemd/system/ssh-socks-{$safeName}.service

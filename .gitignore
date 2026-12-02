@@ -2,6 +2,9 @@
 data/*
 !data/index.php
 
+# Downloaded Xray binary
+bin/xray
+
 # OS / Editor files
 .DS_Store
 Thumbs.db

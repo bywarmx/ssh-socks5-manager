@@ -43,32 +43,60 @@ try {
             break;
         }
 
-        $cmd = [
-            '/usr/bin/sshpass', '-e',
-            '/usr/bin/ssh', '-N',
-            '-D', $tunnel['listen_host'] . ':' . $tunnel['listen_port'],
-            '-p', (string) $tunnel['ssh_port'],
-            '-o', 'StrictHostKeyChecking=no',
-            '-o', 'UserKnownHostsFile=/dev/null',
-            '-o', 'LogLevel=ERROR',
-            '-o', 'ExitOnForwardFailure=yes',
-            '-o', 'ServerAliveInterval=15',
-            '-o', 'ServerAliveCountMax=3',
-            '-o', 'ConnectTimeout=10',
-            $tunnel['ssh_user'] . '@' . $tunnel['ssh_host'],
-        ];
+        $type = $tunnel['type'] ?? 'ssh';
+        $logPrefix = $type === 'xray' ? 'XRAY: ' : 'SSH: ';
 
-        $env = array_merge($_ENV, getenv() ?: [], ['SSHPASS' => $tunnel['ssh_pass']]);
-        $descriptors = [
-            0 => ['file', '/dev/null', 'r'],
-            1 => ['file', '/dev/null', 'w'],
-            2 => ['pipe', 'w'],
-        ];
+        if ($type === 'xray') {
+            try {
+                $xrayConfig = json_encode(buildXrayConfig($tunnel), JSON_UNESCAPED_SLASHES);
+            } catch (Throwable $e) {
+                appendTunnelLog($id, 'Error config Xray: ' . $e->getMessage());
+                setDesiredState($id, 'stopped');
+                break;
+            }
+            $cmd = [SOCKS_XRAY_BIN, 'run', '-c', 'stdin:'];
+            $env = array_merge($_ENV, getenv() ?: []);
+            $descriptors = [
+                0 => ['pipe', 'r'],
+                1 => ['pipe', 'w'],
+                2 => ['pipe', 'w'],
+            ];
+            $proc = proc_open($cmd, $descriptors, $pipes, null, $env);
+            if (!is_resource($proc)) {
+                appendTunnelLog($id, 'Error: no se pudo ejecutar binario Xray.');
+                break;
+            }
+            fwrite($pipes[0], $xrayConfig);
+            fclose($pipes[0]);
+            stream_set_blocking($pipes[1], false);
+        } else {
+            $cmd = [
+                '/usr/bin/sshpass', '-e',
+                '/usr/bin/ssh', '-N',
+                '-D', $tunnel['listen_host'] . ':' . $tunnel['listen_port'],
+                '-p', (string) $tunnel['ssh_port'],
+                '-o', 'StrictHostKeyChecking=no',
+                '-o', 'UserKnownHostsFile=/dev/null',
+                '-o', 'LogLevel=ERROR',
+                '-o', 'ExitOnForwardFailure=yes',
+                '-o', 'ServerAliveInterval=15',
+                '-o', 'ServerAliveCountMax=3',
+                '-o', 'ConnectTimeout=10',
+                $tunnel['ssh_user'] . '@' . $tunnel['ssh_host'],
+            ];
 
-        $proc = proc_open($cmd, $descriptors, $pipes, null, $env);
-        if (!is_resource($proc)) {
-            appendTunnelLog($id, 'Error: no se pudo ejecutar sshpass/ssh.');
-            break;
+            $env = array_merge($_ENV, getenv() ?: [], ['SSHPASS' => $tunnel['ssh_pass']]);
+            $descriptors = [
+                0 => ['file', '/dev/null', 'r'],
+                1 => ['file', '/dev/null', 'w'],
+                2 => ['pipe', 'w'],
+            ];
+
+            $proc = proc_open($cmd, $descriptors, $pipes, null, $env);
+            if (!is_resource($proc)) {
+                appendTunnelLog($id, 'Error: no se pudo ejecutar sshpass/ssh.');
+                break;
+            }
         }
 
         $activeProc = $proc;
@@ -91,15 +119,19 @@ try {
                 break;
             }
 
-            // Leer stderr sin bloquear
+            if (isset($pipes[1]) && is_resource($pipes[1])) {
+                while (($chunk = fread($pipes[1], 4096)) !== false && $chunk !== '') {
+                    $stderrBuf .= $chunk;
+                }
+            }
             while (($chunk = fread($pipes[2], 4096)) !== false && $chunk !== '') {
                 $stderrBuf .= $chunk;
             }
             while (($nl = strpos($stderrBuf, "\n")) !== false) {
                 $line = trim(substr($stderrBuf, 0, $nl));
                 $stderrBuf = substr($stderrBuf, $nl + 1);
-                if ($line !== '') {
-                    appendTunnelLog($id, 'SSH: ' . $line);
+                if ($line !== '' && !str_starts_with($line, 'Xray ') && !str_starts_with($line, 'A unified platform')) {
+                    appendTunnelLog($id, $logPrefix . $line);
                 }
             }
 
@@ -117,14 +149,20 @@ try {
             usleep(250_000);
         }
 
-        // Vaciar cualquier línea restante en stderr
+        if (isset($pipes[1]) && is_resource($pipes[1])) {
+            while (($chunk = fread($pipes[1], 4096)) !== false && $chunk !== '') {
+                $stderrBuf .= $chunk;
+            }
+            fclose($pipes[1]);
+        }
         while (($chunk = fread($pipes[2], 4096)) !== false && $chunk !== '') {
             $stderrBuf .= $chunk;
         }
         if (trim($stderrBuf) !== '') {
             foreach (explode("\n", trim($stderrBuf)) as $line) {
-                if (trim($line) !== '') {
-                    appendTunnelLog($id, 'SSH: ' . trim($line));
+                $line = trim($line);
+                if ($line !== '' && !str_starts_with($line, 'Xray ') && !str_starts_with($line, 'A unified platform')) {
+                    appendTunnelLog($id, $logPrefix . $line);
                 }
             }
         }

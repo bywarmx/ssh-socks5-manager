@@ -2,18 +2,64 @@
 
 require __DIR__ . '/lib.php';
 
+startAuthSession();
+
 // --- API JSON ---
 if (isset($_GET['api'])) {
     header('Content-Type: application/json; charset=utf-8');
     $api = $_GET['api'];
 
     try {
+        if ($api === 'login' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+            $input = json_decode(file_get_contents('php://input'), true) ?: $_POST;
+            $password = (string) ($input['password'] ?? '');
+            if (!verifyPanelPassword($password)) {
+                http_response_code(401);
+                echo json_encode(['ok' => false, 'error' => 'Contraseña incorrecta']);
+                exit;
+            }
+            session_regenerate_id(true);
+            $_SESSION['socks_auth'] = true;
+            echo json_encode(['ok' => true]);
+            exit;
+        }
+
+        if ($api === 'logout' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+            $_SESSION = [];
+            if (ini_get('session.use_cookies')) {
+                $params = session_get_cookie_params();
+                setcookie(session_name(), '', time() - 42000, $params['path'], $params['domain'], $params['secure'], $params['httponly']);
+            }
+            session_destroy();
+            echo json_encode(['ok' => true]);
+            exit;
+        }
+
+        if (!isAuthenticated()) {
+            http_response_code(401);
+            echo json_encode(['ok' => false, 'error' => 'No autenticado', 'auth_required' => true]);
+            exit;
+        }
+
+        if ($api === 'change_password' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+            $input = json_decode(file_get_contents('php://input'), true) ?: $_POST;
+            $current = (string) ($input['current_password'] ?? '');
+            $newPass = (string) ($input['new_password'] ?? '');
+            $confirm = (string) ($input['confirm_password'] ?? '');
+            if ($newPass !== $confirm) {
+                throw new InvalidArgumentException('Las contraseñas nuevas no coinciden');
+            }
+            changePanelPassword($current, $newPass);
+            echo json_encode(['ok' => true]);
+            exit;
+        }
+
         if ($api === 'list') {
             $tunnels = loadTunnels();
             $out = [];
             foreach ($tunnels as $t) {
                 $rt = getTunnelRuntime($t);
-                unset($t['ssh_pass']);
+                $t['type'] = $t['type'] ?? 'ssh';
                 $t['runtime'] = $rt;
                 $out[] = $t;
             }
@@ -33,19 +79,27 @@ if (isset($_GET['api'])) {
             $saved = sanitizeTunnelInput($input, $id);
             $needsRestart = false;
             if ($wasRunning && $prev) {
+                $prevType = $prev['type'] ?? 'ssh';
+                $newType  = $saved['type'] ?? 'ssh';
                 $needsRestart = (
-                    $prev['ssh_host'] !== $saved['ssh_host'] ||
-                    (int) $prev['ssh_port'] !== (int) $saved['ssh_port'] ||
-                    $prev['ssh_user'] !== $saved['ssh_user'] ||
-                    $prev['ssh_pass'] !== $saved['ssh_pass'] ||
+                    $prevType !== $newType ||
                     $prev['listen_host'] !== $saved['listen_host'] ||
                     (int) $prev['listen_port'] !== (int) $saved['listen_port']
                 );
+                if (!$needsRestart && $newType === 'ssh') {
+                    $needsRestart = (
+                        ($prev['ssh_host'] ?? '') !== ($saved['ssh_host'] ?? '') ||
+                        (int) ($prev['ssh_port'] ?? 22) !== (int) ($saved['ssh_port'] ?? 22) ||
+                        ($prev['ssh_user'] ?? '') !== ($saved['ssh_user'] ?? '') ||
+                        ($prev['ssh_pass'] ?? '') !== ($saved['ssh_pass'] ?? '')
+                    );
+                } elseif (!$needsRestart && $newType === 'xray') {
+                    $needsRestart = (($prev['uri'] ?? '') !== ($saved['uri'] ?? ''));
+                }
                 if ($needsRestart) {
                     startTunnel($saved['id']);
                 }
             }
-            unset($saved['ssh_pass']);
             echo json_encode(['ok' => true, 'tunnel' => $saved, 'restarted' => $needsRestart]);
             exit;
         }
@@ -308,6 +362,47 @@ if (isset($_GET['api'])) {
     display: none;
   }
   .toast.show { display: block; }
+  .proto-tag {
+    font-size: 0.68rem; font-weight: 600; letter-spacing: .04em; text-transform: uppercase;
+    padding: 1px 6px; border-radius: 5px;
+    background: rgba(148, 163, 184, 0.1); border: 1px solid var(--border); color: var(--muted);
+  }
+  .seg-tabs {
+    display: inline-flex; background: #090d16; border: 1px solid var(--border);
+    border-radius: 8px; padding: 3px; gap: 3px; margin-bottom: 14px;
+  }
+  .seg-tab {
+    border: none; background: transparent; color: var(--muted);
+    padding: 6px 12px; border-radius: 6px; font-size: 0.78rem; font-weight: 600; cursor: pointer;
+    transition: .14s ease;
+  }
+  .seg-tab.active { background: var(--surface-hover); color: var(--accent); }
+  .input-wrap { position: relative; display: flex; align-items: center; }
+  .input-wrap input { padding-right: 36px; }
+  .input-eye {
+    position: absolute; right: 6px; top: 50%; transform: translateY(-50%);
+    background: none; border: none; color: var(--muted); cursor: pointer;
+    padding: 4px; display: inline-flex; align-items: center; justify-content: center;
+    border-radius: 6px;
+  }
+  .input-eye:hover { color: var(--accent); background: rgba(56,189,248,.08); }
+  .login-wrap {
+    min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px;
+  }
+  .login-card {
+    width: 100%; max-width: 380px;
+    background: var(--surface); backdrop-filter: blur(10px);
+    border: 1px solid var(--border); border-radius: 14px;
+    padding: 26px 24px; box-shadow: 0 25px 60px rgba(0,0,0,.55);
+  }
+  .login-card h1 { margin: 0 0 6px; font-size: 1.2rem; font-weight: 700; letter-spacing: -0.02em; }
+  .login-sub { margin: 0 0 18px; font-size: 0.82rem; color: var(--muted); }
+  .login-err {
+    display: none; margin-top: 10px; padding: 8px 10px; border-radius: 8px;
+    background: rgba(239,68,68,.12); border: 1px solid rgba(239,68,68,.35);
+    color: #fca5a5; font-size: 0.8rem;
+  }
+  .login-hint { margin-top: 12px; font-size: 0.76rem; color: var(--muted); text-align: center; }
   @media (max-width: 640px) {
     .form-grid { grid-template-columns: 1fr; }
     .tunnel-top { flex-direction: column; align-items: stretch; }
@@ -316,10 +411,66 @@ if (isset($_GET['api'])) {
 </style>
 </head>
 <body>
+<?php if (!isAuthenticated()): ?>
+<div class="login-wrap">
+  <div class="login-card">
+    <h1>SOCKS5 Manager</h1>
+    <p class="login-sub">Ingresa tu contraseña para administrar los túneles.</p>
+    <form id="login-form" onsubmit="doLogin(event)">
+      <label for="login-pass">Contraseña</label>
+      <div class="input-wrap">
+        <input type="password" id="login-pass" required autofocus placeholder="Contraseña de acceso">
+        <button type="button" class="input-eye" onclick="toggleInputVis('login-pass', this)" title="Mostrar / ocultar">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+        </button>
+      </div>
+      <div class="login-err" id="login-err"></div>
+      <div style="margin-top:16px;">
+        <button type="submit" class="btn btn-primary" id="login-btn" style="width:100%; height:36px;">Entrar</button>
+      </div>
+      <?php if (verifyPanelPassword(SOCKS_DEFAULT_PASS)): ?>
+        <div class="login-hint">Contraseña inicial por defecto: <span class="mono">123</span></div>
+      <?php endif; ?>
+    </form>
+  </div>
+</div>
+<script>
+function toggleInputVis(id, btn) {
+  const el = document.getElementById(id);
+  el.type = el.type === 'password' ? 'text' : 'password';
+  if (btn) btn.style.color = el.type === 'text' ? 'var(--accent)' : '';
+}
+async function doLogin(ev) {
+  ev.preventDefault();
+  const btn = document.getElementById('login-btn');
+  const err = document.getElementById('login-err');
+  err.style.display = 'none';
+  btn.disabled = true;
+  try {
+    const res = await fetch('?api=login', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({password: document.getElementById('login-pass').value})
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error || 'Error al iniciar sesión');
+    }
+    location.reload();
+  } catch (e) {
+    err.textContent = e.message;
+    err.style.display = 'block';
+    btn.disabled = false;
+  }
+}
+</script>
+</body>
+</html>
+<?php exit; endif; ?>
 <div class="container">
   <div class="header">
     <div class="title-wrap">
-      <h1>SSH SOCKS5</h1>
+      <h1>SOCKS5 Manager</h1>
       <span class="summary-pill">
         <span><b id="stat-running">0</b> activos</span>
         <span class="sep">·</span>
@@ -330,6 +481,12 @@ if (isset($_GET['api'])) {
     <div style="display:flex; gap:6px; align-items:center;">
       <button class="btn btn-icon" onclick="refreshList()" title="Actualizar">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+      </button>
+      <button class="btn btn-icon" onclick="openPassModal()" title="Cambiar contraseña de acceso">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+      </button>
+      <button class="btn btn-icon" onclick="doLogout()" title="Cerrar sesión">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
       </button>
       <button class="btn btn-primary btn-sm" onclick="openFormModal()">+ Nuevo</button>
     </div>
@@ -342,21 +499,32 @@ if (isset($_GET['api'])) {
 <div class="backdrop" id="form-modal">
   <div class="modal">
     <div class="modal-hdr">
-      <h2 id="form-title">Nuevo Túnel SSH SOCKS5</h2>
+      <h2 id="form-title">Nuevo Túnel SOCKS5</h2>
       <button class="close-btn" onclick="closeModal('form-modal')">&times;</button>
     </div>
     <form id="tunnel-form" onsubmit="saveTunnel(event)">
       <input type="hidden" id="f-id">
+      <input type="hidden" id="f-type" value="ssh">
+      <div class="seg-tabs">
+        <button type="button" class="seg-tab active" id="tab-ssh" onclick="setTunnelType('ssh')">SSH (-D)</button>
+        <button type="button" class="seg-tab" id="tab-xray" onclick="setTunnelType('xray')">VLESS · Trojan · VMess</button>
+      </div>
       <div class="form-grid">
         <div class="full">
           <label>Nombre descriptivo</label>
           <input type="text" id="f-name" placeholder="Ej. Nodo Singapore 1">
         </div>
-        <div>
+
+        <div class="full" id="xray-fields" style="display:none;">
+          <label>Enlace URI (vless://, trojan:// o vmess://) <span id="uri-hint" style="color:var(--muted)">*</span></label>
+          <textarea id="f-uri" rows="3" placeholder="vless://uuid@ip:443?security=tls&sni=...#Nombre" oninput="onUriInput()"></textarea>
+        </div>
+
+        <div id="ssh-host-wrap">
           <label>Host SSH *</label>
           <input type="text" id="f-ssh-host" required placeholder="sg1.example.com">
         </div>
-        <div>
+        <div id="ssh-port-wrap">
           <label>Puerto SSH *</label>
           <input type="number" id="f-ssh-port" required min="1" max="65535" value="22">
           <div class="preset-row">
@@ -364,14 +532,20 @@ if (isset($_GET['api'])) {
             <span class="preset" onclick="document.getElementById('f-ssh-port').value=442">442 (Dropbear)</span>
           </div>
         </div>
-        <div>
+        <div id="ssh-user-wrap">
           <label>Usuario SSH *</label>
           <input type="text" id="f-ssh-user" required placeholder="ssh-user">
         </div>
-        <div>
+        <div id="ssh-pass-wrap">
           <label>Contraseña SSH <span id="pass-hint" style="color:var(--muted)"></span></label>
-          <input type="password" id="f-ssh-pass" placeholder="Contraseña">
+          <div class="input-wrap">
+            <input type="password" id="f-ssh-pass" placeholder="Contraseña">
+            <button type="button" class="input-eye" id="f-ssh-pass-eye" onclick="toggleSshPassVis()" title="Mostrar / ocultar contraseña">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </div>
         </div>
+
         <div>
           <label>IP Escucha Local *</label>
           <input type="text" id="f-listen-host" required value="127.0.0.1">
@@ -383,7 +557,7 @@ if (isset($_GET['api'])) {
         <div class="full">
           <div class="check-row">
             <input type="checkbox" id="f-auto" checked>
-            <label for="f-auto">Reconexión automática si se cae la sesión SSH (watchdog persistente)</label>
+            <label for="f-auto">Reconexión automática si se cae la conexión (watchdog persistente)</label>
           </div>
         </div>
         <div class="full">
@@ -460,6 +634,36 @@ if (isset($_GET['api'])) {
   </div>
 </div>
 
+<!-- Modal Cambiar Contraseña -->
+<div class="backdrop" id="pass-modal">
+  <div class="modal" style="max-width:400px;">
+    <div class="modal-hdr">
+      <h2>Cambiar contraseña de acceso</h2>
+      <button class="close-btn" onclick="closeModal('pass-modal')">&times;</button>
+    </div>
+    <form id="pass-form" onsubmit="savePanelPassword(event)">
+      <div class="form-grid" style="grid-template-columns:1fr;">
+        <div>
+          <label>Contraseña actual *</label>
+          <input type="password" id="p-current" required placeholder="Contraseña actual">
+        </div>
+        <div>
+          <label>Nueva contraseña *</label>
+          <input type="password" id="p-new" required placeholder="Nueva contraseña">
+        </div>
+        <div>
+          <label>Confirmar nueva contraseña *</label>
+          <input type="password" id="p-confirm" required placeholder="Repite la nueva contraseña">
+        </div>
+      </div>
+      <div class="modal-ftr">
+        <button type="button" class="btn" onclick="closeModal('pass-modal')">Cancelar</button>
+        <button type="submit" class="btn btn-primary" id="save-pass-btn">Actualizar clave</button>
+      </div>
+    </form>
+  </div>
+</div>
+
 <div class="toast" id="toast"></div>
 
 <script>
@@ -480,6 +684,10 @@ function esc(s) {
 async function api(path, opts = {}) {
   const res = await fetch('?api=' + path, opts);
   const data = await res.json();
+  if (res.status === 401 || data.auth_required) {
+    location.reload();
+    throw new Error(data.error || 'Sesión expirada');
+  }
   if (!res.ok || !data.ok) {
     throw new Error(data.error || 'Error en la petición');
   }
@@ -516,6 +724,12 @@ function renderTunnels(list) {
     const isBusy = st !== 'stopped';
     const uri = `socks5://${t.listen_host}:${t.listen_port}`;
 
+    const isXray = (t.type || 'ssh') === 'xray';
+    const protoBadge = isXray ? (t.proto || 'xray').toUpperCase() : 'SSH';
+    const remoteText = isXray
+      ? (t.remote_label || 'Xray URI')
+      : `${t.ssh_user}@${t.ssh_host}:${t.ssh_port}`;
+
     return `
       <div class="tunnel-card">
         <div class="tunnel-top">
@@ -523,6 +737,7 @@ function renderTunnels(list) {
             <div class="tunnel-name">
               <span class="dot ${dotCls}" title="${stTitle}"></span>
               <span>${esc(t.name)}</span>
+              <span class="proto-tag">${esc(protoBadge)}</span>
               <button class="uri-chip" onclick="copyRaw('${esc(uri)}')" title="Copiar ${esc(uri)}">
                 <span>${esc(uri)}</span>
                 <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
@@ -530,7 +745,7 @@ function renderTunnels(list) {
               ${t.runtime.uptime ? `<span class="uptime-tag">${esc(t.runtime.uptime)}</span>` : ''}
             </div>
             <div class="tunnel-meta">
-              <span class="mono">${esc(t.ssh_user)}@${esc(t.ssh_host)}:${esc(t.ssh_port)}</span>
+              <span class="mono">${esc(remoteText)}</span>
               ${t.runtime.ssh_pid ? `<span class="sep">·</span><span>PID <span class="mono">${t.runtime.ssh_pid}</span></span>` : ''}
               ${t.notes ? `<span class="sep">·</span><span>${esc(t.notes)}</span>` : ''}
             </div>
@@ -588,6 +803,46 @@ async function deleteTunnel(id, name) {
 function openModal(id) { document.getElementById(id).classList.add('open'); }
 function closeModal(id) { document.getElementById(id).classList.remove('open'); }
 
+function setTunnelType(type, isEdit = false) {
+  document.getElementById('f-type').value = type;
+  document.getElementById('tab-ssh').classList.toggle('active', type === 'ssh');
+  document.getElementById('tab-xray').classList.toggle('active', type === 'xray');
+
+  const isXray = type === 'xray';
+  document.getElementById('xray-fields').style.display = isXray ? 'block' : 'none';
+  ['ssh-host-wrap', 'ssh-port-wrap', 'ssh-user-wrap', 'ssh-pass-wrap'].forEach(id => {
+    document.getElementById(id).style.display = isXray ? 'none' : 'block';
+  });
+
+  document.getElementById('f-ssh-host').required = !isXray;
+  document.getElementById('f-ssh-port').required = !isXray;
+  document.getElementById('f-ssh-user').required = !isXray;
+  document.getElementById('f-ssh-pass').required = !isXray && !isEdit;
+  document.getElementById('f-uri').required = isXray && !isEdit;
+}
+
+function onUriInput() {
+  const uri = document.getElementById('f-uri').value.trim();
+  const nameInput = document.getElementById('f-name');
+  if (!nameInput.value && uri.includes('#')) {
+    try {
+      nameInput.value = decodeURIComponent(uri.split('#').pop());
+    } catch (_) {}
+  }
+}
+
+function setSshPassVis(visible) {
+  const inp = document.getElementById('f-ssh-pass');
+  const eye = document.getElementById('f-ssh-pass-eye');
+  inp.type = visible ? 'text' : 'password';
+  if (eye) eye.style.color = visible ? 'var(--accent)' : '';
+}
+
+function toggleSshPassVis() {
+  const inp = document.getElementById('f-ssh-pass');
+  setSshPassVis(inp.type === 'password');
+}
+
 function openFormModal(id = '') {
   const f = document.getElementById('tunnel-form');
   f.reset();
@@ -595,28 +850,74 @@ function openFormModal(id = '') {
   if (id) {
     const t = tunnelsCache.find(x => x.id === id);
     if (!t) return;
+    const type = t.type || 'ssh';
     document.getElementById('form-title').textContent = 'Editar Túnel: ' + t.name;
     document.getElementById('f-name').value = t.name;
-    document.getElementById('f-ssh-host').value = t.ssh_host;
-    document.getElementById('f-ssh-port').value = t.ssh_port;
-    document.getElementById('f-ssh-user').value = t.ssh_user;
-    document.getElementById('f-ssh-pass').value = '';
-    document.getElementById('f-ssh-pass').required = false;
-    document.getElementById('pass-hint').textContent = '(dejar vacío para conservar)';
     document.getElementById('f-listen-host').value = t.listen_host;
     document.getElementById('f-listen-port').value = t.listen_port;
     document.getElementById('f-auto').checked = !!t.auto_reconnect;
     document.getElementById('f-notes').value = t.notes || '';
+    if (type === 'xray') {
+      document.getElementById('f-uri').value = t.uri || '';
+      document.getElementById('uri-hint').textContent = '*';
+      setTunnelType('xray', true);
+    } else {
+      document.getElementById('f-ssh-host').value = t.ssh_host || '';
+      document.getElementById('f-ssh-port').value = t.ssh_port || 22;
+      document.getElementById('f-ssh-user').value = t.ssh_user || '';
+      document.getElementById('f-ssh-pass').value = t.ssh_pass || '';
+      document.getElementById('pass-hint').textContent = '*';
+      setSshPassVis(true);
+      setTunnelType('ssh', true);
+    }
   } else {
-    document.getElementById('form-title').textContent = 'Nuevo Túnel SSH SOCKS5';
+    document.getElementById('form-title').textContent = 'Nuevo Túnel SOCKS5';
     document.getElementById('f-ssh-port').value = 22;
     document.getElementById('f-listen-host').value = '127.0.0.1';
     document.getElementById('f-listen-port').value = 1080 + tunnelsCache.length;
-    document.getElementById('f-ssh-pass').required = true;
     document.getElementById('pass-hint').textContent = '*';
+    document.getElementById('uri-hint').textContent = '*';
     document.getElementById('f-auto').checked = true;
+    setSshPassVis(false);
+    setTunnelType('ssh', false);
   }
   openModal('form-modal');
+}
+
+function openPassModal() {
+  document.getElementById('pass-form').reset();
+  openModal('pass-modal');
+}
+
+async function savePanelPassword(ev) {
+  ev.preventDefault();
+  const btn = document.getElementById('save-pass-btn');
+  btn.disabled = true;
+  try {
+    await api('change_password', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        current_password: document.getElementById('p-current').value,
+        new_password: document.getElementById('p-new').value,
+        confirm_password: document.getElementById('p-confirm').value,
+      })
+    });
+    closeModal('pass-modal');
+    toast('Contraseña de acceso actualizada');
+  } catch (e) {
+    toast('Error: ' + e.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function doLogout() {
+  try {
+    await fetch('?api=logout', {method: 'POST'});
+  } finally {
+    location.reload();
+  }
 }
 
 async function saveTunnel(ev) {
@@ -624,18 +925,24 @@ async function saveTunnel(ev) {
   const btn = document.getElementById('save-btn');
   btn.disabled = true;
   try {
+    const type = document.getElementById('f-type').value || 'ssh';
     const payload = {
       id: document.getElementById('f-id').value || null,
+      type,
       name: document.getElementById('f-name').value,
-      ssh_host: document.getElementById('f-ssh-host').value,
-      ssh_port: parseInt(document.getElementById('f-ssh-port').value, 10),
-      ssh_user: document.getElementById('f-ssh-user').value,
-      ssh_pass: document.getElementById('f-ssh-pass').value,
       listen_host: document.getElementById('f-listen-host').value,
       listen_port: parseInt(document.getElementById('f-listen-port').value, 10),
       auto_reconnect: document.getElementById('f-auto').checked,
       notes: document.getElementById('f-notes').value,
     };
+    if (type === 'xray') {
+      payload.uri = document.getElementById('f-uri').value;
+    } else {
+      payload.ssh_host = document.getElementById('f-ssh-host').value;
+      payload.ssh_port = parseInt(document.getElementById('f-ssh-port').value, 10);
+      payload.ssh_user = document.getElementById('f-ssh-user').value;
+      payload.ssh_pass = document.getElementById('f-ssh-pass').value;
+    }
     const res = await api('save', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
