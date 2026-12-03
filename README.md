@@ -1,10 +1,10 @@
 # SSH SOCKS5 Manager
 
-Panel web ligero en **PHP puro** (sin frameworks ni dependencias externas) para crear, editar, iniciar, detener, monitorear y probar múltiples **puentes SOCKS5 persistentes** sobre **SSH (`ssh -N -D`)** y **Xray (`vless://`, `trojan://`, `vmess://`)**, listo para usar con peticiones `curl` en PHP.
+Panel web ligero en **PHP puro** (sin frameworks ni dependencias externas) para crear, editar, iniciar, detener, monitorear y probar múltiples **puentes SOCKS5 persistentes** sobre **SSH (`ssh -N -D`)** y **Xray** (`vless://`, `trojan://`, `vmess://` y JSON outbound como `shadowsocks`, `socks` o `http`), listo para usar con peticiones `curl` en PHP o como Gateway local SOCKS5/HTTP.
 
 ## Características
 
-- **SSH y Xray en un solo panel:** soporta túneles `SSH (-D)` y enlaces `vless://`, `trojan://` o `vmess://` (TCP, WebSocket, gRPC, HTTPUpgrade, xHTTP, TLS y Reality).
+- **SSH y Xray en un solo panel:** soporta túneles `SSH (-D)`, enlaces URI (`vless://`, `trojan://`, `vmess://` con TCP, WebSocket, gRPC, HTTPUpgrade, xHTTP, TLS y Reality) y outbounds **JSON de Xray** (`vless`, `trojan`, `vmess`, `shadowsocks`, `socks`, `http`).
 - **Modo OpenClash Mod (`v0.47.110-PC`):**
   - Interfaz estilizada con el tema claro/oscuro de OpenClash (`assets/openclash/css/oc.css`), banner informativo, **My IP** y conmutador rápido de tema Sol/Luna.
   - Gateway unificado sobre `bin/xray` (`socks5://127.0.0.1:1070`, `http://127.0.0.1:7890` configurables) y API interna de estadísticas (`127.0.0.1:10085`) con métricas en vivo (`Up`, `Down`, `Up Total`, `Down Total`, `Connect`, `RAM`, `CPU %`, `Load Avg`).
@@ -23,6 +23,137 @@ Panel web ligero en **PHP puro** (sin frameworks ni dependencias externas) para 
   - Al editar una configuración autenticado se muestran todos los datos (incluida la contraseña SSH con botón mostrar/ocultar y la URI Xray completa).
   - Las contraseñas SSH se pasan por variable de entorno (`SSHPASS`), nunca como argumento visible en `ps`.
   - La base JSON, credenciales, PIDs y logs se guardan en `data/*.php` encabezados por `<?php http_response_code(403); exit; ?>`.
+
+## Protocolos soportados y ejemplos
+
+| Protocolo | Formato aceptado | Transportes / Seguridad | Observaciones |
+| :--- | :--- | :--- | :--- |
+| **SSH (`-D`)** | Formulario SSH / Clash YAML (`type: ssh`) | OpenSSH (`22`), Dropbear (`442`), `sshpass -e` | Túnel SOCKS5 dinámico con `ServerAliveInterval=15` |
+| **VLESS** | URI `vless://` / JSON Xray / Clash YAML | `tcp`, `ws`, `grpc`, `httpupgrade`, `xhttp` (`splithttp`) · `none`, `tls`, `reality` | Soporta `flow` (`xtls-rprx-vision`), `sni`, `fp`, `pbk`, `sid`, `spx` |
+| **Trojan** | URI `trojan://` / JSON Xray / Clash YAML | `tcp`, `ws`, `grpc`, `httpupgrade`, `xhttp` · `tls`, `reality` | TLS activo por defecto si no se especifica |
+| **VMess** | URI `vmess://` (Base64 JSON) / JSON Xray / Clash YAML | `tcp`, `ws`, `grpc`, `httpupgrade`, `xhttp` · `none`, `tls` | Cifrado configurable (`auto`, `aes-128-gcm`, `chacha20-poly1305`, `none`) |
+| **Shadowsocks** | **JSON Xray** (`protocol: "shadowsocks"`) | Streams TCP/UDP nativos de Xray | Debe usar `settings.servers[0]` (o formato JSON completo con `outbounds`) |
+| **SOCKS5 (upstream)** | **JSON Xray** (`protocol: "socks"`) | TCP / UDP · Auth usuario/clave opcional | Útil para encadenar otro proxy SOCKS5 externo |
+| **HTTP (upstream)** | **JSON Xray** (`protocol: "http"`) | HTTP CONNECT · Auth usuario/clave opcional | Salida a través de un proxy HTTP externo |
+| **Gateway local** | Inbound Xray (`buildRouterConfig`) | `socks` (`127.0.0.1:1070`) + `http` (`127.0.0.1:7890`) | Expone ambos protocolos locales hacia tus túneles activos |
+
+> **Nota técnica (`wireguard` / `hysteria`):** el binario incluido (`bin/xray` `Xray 26.11.9`) compila soporte para `wireguard` y `hysteria`, pero el parser actual (`parseXrayJsonInput` / `extractXrayOutboundEndpoint` en `lib.php`) exige `settings.vnext[0].address` o `settings.servers[0].address` (o `address` en el nivel raíz), por lo que todavía no acepta esquemas `wireguard` (`peers[0].endpoint`) ni `hysteria` directamente desde la interfaz.
+
+### Ejemplos listos para pegar en el campo **URI o JSON Xray**
+
+#### 1. VLESS + Reality + XTLS Vision (`vless://`)
+
+```text
+vless://11111111-1111-1111-1111-111111111111@ejemplo.com:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.cloudflare.com&fp=chrome&pbk=CLAVE_PUBLICA_REALITY&sid=01ab&type=tcp#VLESS-Reality
+```
+
+#### 2. Trojan + WebSocket + TLS (`trojan://`)
+
+```text
+trojan://tu-password@ejemplo.com:443?security=tls&sni=cdn.ejemplo.com&type=ws&host=cdn.ejemplo.com&path=%2Ftrojan#Trojan-WS
+```
+
+#### 3. VMess + WebSocket + TLS (`vmess://`)
+
+Decodificado antes de Base64:
+
+```json
+{
+  "v": "2",
+  "ps": "VMess-WS",
+  "add": "ejemplo.com",
+  "port": "443",
+  "id": "11111111-1111-1111-1111-111111111111",
+  "aid": "0",
+  "scy": "auto",
+  "net": "ws",
+  "type": "none",
+  "host": "cdn.ejemplo.com",
+  "path": "/vmess",
+  "tls": "tls",
+  "sni": "cdn.ejemplo.com"
+}
+```
+
+#### 4. Shadowsocks (JSON Xray)
+
+Pega el JSON completo en el campo **URI o JSON Xray** (el panel conserva el `outbound` y crea automáticamente el `inbound` SOCKS5 local):
+
+```json
+{
+  "remarks": "Shadowsocks-01",
+  "protocol": "shadowsocks",
+  "settings": {
+    "servers": [
+      {
+        "address": "198.51.100.20",
+        "port": 8388,
+        "method": "aes-256-gcm",
+        "password": "tu-password-ss"
+      }
+    ]
+  }
+}
+```
+
+#### 5. Proxy SOCKS5 o HTTP upstream (JSON Xray)
+
+```json
+{
+  "remarks": "SOCKS5-Chain",
+  "protocol": "socks",
+  "settings": {
+    "servers": [
+      {
+        "address": "198.51.100.30",
+        "port": 1080,
+        "users": [
+          {
+            "user": "usuario",
+            "pass": "clave"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+```json
+{
+  "remarks": "HTTP-Upstream",
+  "protocol": "http",
+  "settings": {
+    "servers": [
+      {
+        "address": "198.51.100.40",
+        "port": 8080,
+        "users": [
+          {
+            "user": "usuario",
+            "pass": "clave"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+#### 6. SSH dinámico (`ssh -N -D`) desde formulario o Clash YAML
+
+```yaml
+proxies:
+  - name: "SSH Singapore 1"
+    type: ssh
+    server: ssh-sg1.ejemplo.org
+    port: 442
+    username: usuario-ssh
+    password: "123"
+    listen-host: 127.0.0.1
+    listen-port: 1080
+    auto-reconnect: true
+```
 
 ## Requisitos
 
