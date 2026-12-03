@@ -2211,24 +2211,49 @@ function renderOpenClash(r) {
     return `<option value="${esc(p.name)}"${sel}>${esc(p.name)} (${p.rules_count ?? 0} reglas)</option>`;
   }).join('');
 
-  if (!(document.activeElement && document.activeElement.id === 'oc-profile-select')) {
-  document.getElementById('oc-gateway-card').innerHTML = `
-    <div class="main-cards-container">
-      <div class="announcement-card">
-        <div class="announcement-banner">
-          <div class="megaphone-container">
-            <svg id="megaphone" xmlns="http://www.w3.org/2000/svg" width="15" height="15" fill="currentColor" viewBox="0 0 256 256">
-              <path d="M228.54,86.66l-176.06-54A16,16,0,0,0,32,48V192a16,16,0,0,0,16,16,16,16,0,0,0,4.52-.65L136,181.73V192a16,16,0,0,0,16,16h32a16,16,0,0,0,16-16v-29.9l28.54-8.75A16.09,16.09,0,0,0,240,138V102A16.09,16.09,0,0,0,228.54,86.66ZM136,165,48,192V48l88,27Zm48,27H152V176.82L184,167Zm40-54-.11,0L152,160.08V79.92l71.89,22,.11,0v36Z"></path>
-            </svg>
-          </div>
-          <div class="announcement-content scrolling" style="--scroll-distance: -160%; animation-duration: 24s;">
-            OpenClash Mod v${esc(rt.oc_version || '0.47.110-PC')} · Core ${esc(rt.xray_version || 'Xray')} · Perfil activo: ${esc(activeProfile)} (${activeRulesCount}/${totalRulesCount} reglas) · ${ds.alive && ds.mode === 'manual' ? 'Sistema PC sincronizado (' + esc(ds.socks || socksUri) + ')' : 'Modo local en esta PC'}
+  const announceMsg = `OpenClash Mod v${rt.oc_version || '0.47.110-PC'} · Core ${rt.xray_version || 'Xray'} · Perfil activo: ${activeProfile} (${activeRulesCount}/${totalRulesCount} reglas) · ${ds.alive && ds.mode === 'manual' ? 'Sistema PC sincronizado (' + (ds.socks || socksUri) + ')' : 'Modo local en esta PC'}`;
+  const gwWrap = document.getElementById('oc-gateway-card');
+  if (!document.getElementById('oc-left-card') || !document.getElementById('oc-right-card')) {
+    gwWrap.innerHTML = `
+      <div class="main-cards-container">
+        <div class="announcement-card">
+          <div id="oc-announce-banner" class="announcement-banner" onmouseenter="document.getElementById('oc-announce-content')?.classList.add('paused')" onmouseleave="document.getElementById('oc-announce-content')?.classList.remove('paused')">
+            <div class="megaphone-container">
+              <svg id="megaphone" xmlns="http://www.w3.org/2000/svg" width="15" height="15" fill="currentColor" viewBox="0 0 256 256">
+                <path d="M228.54,86.66l-176.06-54A16,16,0,0,0,32,48V192a16,16,0,0,0,16,16,16,16,0,0,0,4.52-.65L136,181.73V192a16,16,0,0,0,16,16h32a16,16,0,0,0,16-16v-29.9l28.54-8.75A16.09,16.09,0,0,0,240,138V102A16.09,16.09,0,0,0,228.54,86.66ZM136,165,48,192V48l88,27Zm48,27H152V176.82L184,167Zm40-54-.11,0L152,160.08V79.92l71.89,22,.11,0v36Z"></path>
+              </svg>
+            </div>
+            <div id="oc-announce-content" class="announcement-content"></div>
           </div>
         </div>
+        <div id="oc-left-card" class="main-card"></div>
+        <div id="oc-right-card" class="main-card"></div>
       </div>
+    `;
+  }
+  const annBanner = document.getElementById('oc-announce-banner');
+  const annEl = document.getElementById('oc-announce-content');
+  if (annBanner && annEl) {
+    const visibleW = annBanner.clientWidth;
+    if (annEl.dataset.msg !== announceMsg || (visibleW > 0 && !annEl.dataset.measured)) {
+      annEl.dataset.msg = announceMsg;
+      annEl.textContent = announceMsg;
+      annEl.classList.remove('scrolling');
+      void annEl.offsetWidth;
+      const vpW = visibleW || 700;
+      const txtW = annEl.scrollWidth || 500;
+      if (visibleW > 0 && annEl.scrollWidth > 0) annEl.dataset.measured = '1';
+      const dist = -(txtW + vpW);
+      const durSec = Math.max(12, Math.min(36, Math.round((txtW + vpW) / 70)));
+      annBanner.style.setProperty('--scroll-distance', dist + 'px');
+      annEl.style.animationDuration = durSec + 's';
+      annEl.style.animationIterationCount = 'infinite';
+      annEl.classList.add('scrolling');
+    }
+  }
 
-      <!-- Left Main Card (estilo exacto status.htm) -->
-      <div class="main-card">
+  if (!(document.activeElement && document.activeElement.id === 'oc-profile-select')) {
+  document.getElementById('oc-left-card').innerHTML = `
         <!-- Row 1: Running Status -->
         <div class="card-row full-width core-status-row">
           <div class="sub-card">
@@ -2397,10 +2422,8 @@ function renderOpenClash(r) {
             </div>
           </div>
         </div>
-      </div>
-
-      <!-- Right Main Card (estilo exacto status.htm) -->
-      <div class="main-card">
+  `;
+  document.getElementById('oc-right-card').innerHTML = `
         <!-- Row 1: Control Panel & Mix Proxy (status.htm exacto) -->
         <div class="card-row dual-cards">
           <div class="sub-card">
@@ -2477,8 +2500,6 @@ function renderOpenClash(r) {
           <div class="sub-card stat-item"><span class="stat-label">CPU</span><span class="stat-value">${rt.cpu_pct != null ? rt.cpu_pct + ' %' : '0 %'}</span></div>
           <div class="sub-card stat-item"><span class="stat-label">Load Avg</span><span class="stat-value">${esc(rt.load_avg ?? '0')}</span></div>
         </div>
-      </div>
-    </div>
   `;
   }
 

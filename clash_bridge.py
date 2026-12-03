@@ -23,10 +23,164 @@ PING_DB = os.path.join(DATA_DIR, "ping_cache.db.php")
 STATS_DB = os.path.join(DATA_DIR, "router_stats.db.php")
 ROUTER_LOG = os.path.join(DATA_DIR, "log___router__.log.php")
 BRIDGE_PID = os.path.join(DATA_DIR, "clash_bridge.pid")
+XRAY_BIN = os.path.join(BASE_DIR, "bin", "xray")
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 SCRIPT_MTIME = os.path.getmtime(__file__)
 SHOULD_QUIT = False
+
+_LIVE_TOTALS_CACHE = {"ts": 0.0, "up": 0, "down": 0}
+_LIVE_MEM_CACHE = {"ts": 0.0, "bytes": 0}
+_LIVE_SOCKS_CACHE = {"ts": 0.0, "map": {}}
+
+
+def _split_host_port(ep):
+    ep = (ep or "").strip()
+    if ":" not in ep:
+        return ep.strip("[]"), ""
+    ip_part, port_part = ep.rsplit(":", 1)
+    ip_norm = ip_part.strip("[]")
+    if ip_norm.startswith("::ffff:"):
+        ip_norm = ip_norm[7:]
+    return ip_norm, port_part.strip()
+
+
+def query_live_xray_totals(router=None):
+    """Query Xray StatsService on demand when Yacd WS/HTTP requests traffic stats."""
+    now = time.monotonic()
+    if now - _LIVE_TOTALS_CACHE["ts"] < 0.4:
+        return _LIVE_TOTALS_CACHE["up"], _LIVE_TOTALS_CACHE["down"]
+
+    router = router or (read_guarded_json(ROUTER_DB, {}) or {})
+    api_port = int(router.get("api_port") or 10085)
+    up_t, dn_t = None, None
+
+    if api_port > 0 and os.access(XRAY_BIN, os.X_OK):
+        try:
+            res = subprocess.run(
+                [XRAY_BIN, "api", "statsquery", f"--server=127.0.0.1:{api_port}", "-t", "1"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                data = json.loads(res.stdout)
+                if isinstance(data, dict) and isinstance(data.get("stat"), list):
+                    u_sum, d_sum = 0, 0
+                    for row in data["stat"]:
+                        name = str(row.get("name") or "")
+                        m = re.match(r"^inbound>>>(socks-in|http-in)>>>traffic>>>(uplink|downlink)$", name)
+                        if not m:
+                            continue
+                        val = int(row.get("value") or 0)
+                        if m.group(2) == "uplink":
+                            u_sum += val
+                        else:
+                            d_sum += val
+                    up_t, dn_t = u_sum, d_sum
+        except Exception:
+            pass
+
+    if up_t is None or dn_t is None:
+        stats = read_guarded_json(STATS_DB, {}) or {}
+        up_t = int(stats.get("up_total") or 0)
+        dn_t = int(stats.get("down_total") or 0)
+
+    _LIVE_TOTALS_CACHE.update({"ts": now, "up": up_t, "down": dn_t})
+    return up_t, dn_t
+
+
+def query_live_xray_memory(router=None):
+    """Read Xray RSS memory (or statssys Alloc) on demand."""
+    now = time.monotonic()
+    if now - _LIVE_MEM_CACHE["ts"] < 0.9:
+        return _LIVE_MEM_CACHE["bytes"]
+
+    inuse = 0
+    stats = read_guarded_json(STATS_DB, {}) or {}
+    pid = stats.get("pid")
+    if pid and os.path.exists(f"/proc/{pid}/status"):
+        try:
+            with open(f"/proc/{pid}/status", "r", encoding="utf-8", errors="ignore") as pf:
+                m = re.search(r"VmRSS:\s+(\d+)\s+kB", pf.read())
+                if m:
+                    inuse = int(m.group(1)) * 1024
+        except Exception:
+            pass
+
+    if inuse <= 0 and os.access(XRAY_BIN, os.X_OK):
+        router = router or (read_guarded_json(ROUTER_DB, {}) or {})
+        api_port = int(router.get("api_port") or 10085)
+        try:
+            res = subprocess.run(
+                [XRAY_BIN, "api", "statssys", f"--server=127.0.0.1:{api_port}", "-t", "1"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                d = json.loads(res.stdout)
+                inuse = int(d.get("Sys") or d.get("Alloc") or 0)
+        except Exception:
+            pass
+
+    if inuse <= 0:
+        inuse = 12 * 1024 * 1024
+    _LIVE_MEM_CACHE.update({"ts": now, "bytes": inuse})
+    return inuse
+
+
+def query_live_socket_bytes(socks_port, http_port):
+    """Capture active TCP socket byte counters from kernel via ss only when queried."""
+    now = time.monotonic()
+    if now - _LIVE_SOCKS_CACHE["ts"] < 0.4:
+        return _LIVE_SOCKS_CACHE["map"]
+
+    sock_map = {}
+    ports = sorted({int(p) for p in (socks_port, http_port) if p and int(p) > 0})
+    if not ports:
+        _LIVE_SOCKS_CACHE.update({"ts": now, "map": sock_map})
+        return sock_map
+
+    flt = " or ".join(f"sport = :{p}" for p in ports)
+    try:
+        res = subprocess.run(
+            ["ss", "-tinH", f"( {flt} )"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+        )
+        if res.returncode == 0 and res.stdout:
+            cur_key = None
+            cur_fallback = None
+            for raw_ln in res.stdout.splitlines():
+                if not raw_ln.strip():
+                    continue
+                if not raw_ln[0].isspace():
+                    parts = raw_ln.split()
+                    cur_key = None
+                    cur_fallback = None
+                    if len(parts) >= 5:
+                        _, lport = _split_host_port(parts[3])
+                        pip, pport = _split_host_port(parts[4])
+                        if lport and pport:
+                            cur_key = (lport, pip, pport)
+                            cur_fallback = (lport, pport)
+                elif cur_key is not None:
+                    ms = re.search(r"\bbytes_sent:(\d+)", raw_ln)
+                    mr = re.search(r"\bbytes_received:(\d+)", raw_ln)
+                    # Inbound socket: bytes_received = client upload, bytes_sent = client download
+                    up_b = int(mr.group(1)) if mr else 0
+                    dn_b = int(ms.group(1)) if ms else 0
+                    sock_map[cur_key] = (up_b, dn_b)
+                    sock_map.setdefault(cur_fallback, (up_b, dn_b))
+                    cur_key = None
+                    cur_fallback = None
+    except Exception:
+        pass
+
+    _LIVE_SOCKS_CACHE.update({"ts": now, "map": sock_map})
+    return sock_map
 
 
 def read_guarded_json(path, default=None):
@@ -266,22 +420,42 @@ def match_rule_name(router, host):
     return "Match", "Match"
 
 
-def build_connections_payload():
-    stats = read_guarded_json(STATS_DB, {}) or {}
-    up_total = int(stats.get("up_total") or 0)
-    down_total = int(stats.get("down_total") or 0)
+def _epoch_to_iso(ts_sec, ms_str="000"):
+    lt = time.localtime(ts_sec)
+    tz_off = time.strftime("%z", lt) or "-0600"
+    tz_iso = f"{tz_off[:3]}:{tz_off[3:]}" if len(tz_off) == 5 else "Z"
+    return f"{time.strftime('%Y-%m-%dT%H:%M:%S', lt)}.{ms_str}{tz_iso}"
+
+
+def build_connections_payload(session=None):
     router = read_guarded_json(ROUTER_DB, {}) or {}
+    up_total, down_total = query_live_xray_totals(router)
+    mem_bytes = query_live_xray_memory(router)
+    socks_port = int(router.get("socks_port") or 1070)
+    http_port = int(router.get("http_port") or 7890)
+    active_socks = query_live_socket_bytes(socks_port, http_port)
+    claimed_sockets = set()
+
+    if session is not None:
+        if session.get("base_socks") is None:
+            session["base_socks"] = dict(active_socks)
+        if session.get("base_totals") is None:
+            session["base_totals"] = (up_total, down_total)
+        up_total = max(0, up_total - session["base_totals"][0])
+        down_total = max(0, down_total - session["base_totals"][1])
+
     tunnels = read_guarded_json(TUNNELS_DB, []) or []
     t_by_id = {t["id"]: t for t in tunnels if "id" in t}
     conns = []
     if os.path.exists(ROUTER_LOG):
         try:
             with open(ROUTER_LOG, "r", encoding="utf-8", errors="ignore") as f:
-                lines = f.readlines()[-200:]
+                lines = f.readlines()[-600:]
             rx = re.compile(
                 r"^\[[^\]]+\]\s+ROUTER:\s+(\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2})(?:\.(\d+))?\s+from\s+(?:(tcp|udp):)?([^\s]+)\s+accepted\s+(?:(tcp|udp):|//)?([^\s]+):(\d+)\s+\[([^\]]+)\]",
                 re.I,
             )
+            now_epoch = time.time()
             for idx, ln in enumerate(reversed(lines)):
                 m = rx.match(ln.strip())
                 if not m:
@@ -295,8 +469,37 @@ def build_connections_payload():
                 raw_tag = m.group(8)
                 tag = raw_tag.split("->")[-1].strip()
                 in_tag = raw_tag.split("->")[0].strip() if "->" in raw_tag else "socks-in"
-                src_ip = client.rsplit(":", 1)[0].strip("[]") if ":" in client else client
-                src_port = client.rsplit(":", 1)[-1] if ":" in client else "0"
+                src_ip, src_port = _split_host_port(client)
+                if not src_port:
+                    src_port = "0"
+
+                in_port = str(http_port if "http" in in_tag else socks_port)
+                sock_key = (in_port, src_ip, src_port)
+                sock_fb = (in_port, src_port)
+                sock_bytes = None
+                if proto == "tcp":
+                    if sock_key not in claimed_sockets and sock_key in active_socks:
+                        sock_bytes = active_socks[sock_key]
+                        claimed_sockets.add(sock_key)
+                        claimed_sockets.add(sock_fb)
+                    elif sock_fb not in claimed_sockets and sock_fb in active_socks:
+                        sock_bytes = active_socks[sock_fb]
+                        claimed_sockets.add(sock_fb)
+                    else:
+                        # Closed before now: omit from active list so Yacd moves seen ones to Closed
+                        continue
+                else:
+                    # UDP is connectionless in ss; keep only fresh entries (~3s) so Yacd retires them cleanly
+                    try:
+                        line_epoch = time.mktime(time.strptime(dt_base, "%Y/%m/%d %H:%M:%S"))
+                        age = now_epoch - line_epoch
+                        if age < -5 or age > 3.0:
+                            continue
+                        if session is not None and line_epoch < session["start_epoch"] - 0.5:
+                            continue
+                    except Exception:
+                        continue
+
                 if tag.startswith("tun_"):
                     tid = tag[4:]
                     chain = [t_by_id.get(tid, {}).get("name") or tid]
@@ -308,9 +511,30 @@ def build_connections_payload():
                 rname, rtype = match_rule_name(router, host)
                 is_ip = bool(re.match(r"^\d+\.\d+\.\d+\.\d+$", host))
                 stable_id = hashlib.md5(f"{dt_base}.{ms_part}|{client}|{host}:{port}|{tag}".encode()).hexdigest()[:12]
-                tz_off = time.strftime("%z") or "-0600"
-                tz_iso = f"{tz_off[:3]}:{tz_off[3:]}" if len(tz_off) == 5 else "Z"
-                start_iso = f"{dt_base.replace('/', '-').replace(' ', 'T')}.{ms_part}{tz_iso}"
+                conn_up, conn_dn = sock_bytes if sock_bytes is not None else (0, 0)
+                start_iso = None
+
+                if session is not None and proto == "tcp":
+                    try:
+                        line_epoch = time.mktime(time.strptime(dt_base, "%Y/%m/%d %H:%M:%S"))
+                    except Exception:
+                        line_epoch = 0.0
+                    if line_epoch < session["start_epoch"] - 0.5:
+                        base_pair = session["base_socks"].get(sock_key) or session["base_socks"].get(sock_fb)
+                        if base_pair is not None:
+                            conn_up = max(0, conn_up - base_pair[0])
+                            conn_dn = max(0, conn_dn - base_pair[1])
+                            if conn_up == 0 and conn_dn == 0:
+                                continue
+                            first_ts = session["first_seen"].setdefault(stable_id, now_epoch)
+                            start_iso = _epoch_to_iso(first_ts, "000")
+                        else:
+                            continue
+
+                if start_iso is None:
+                    tz_off = time.strftime("%z") or "-0600"
+                    tz_iso = f"{tz_off[:3]}:{tz_off[3:]}" if len(tz_off) == 5 else "Z"
+                    start_iso = f"{dt_base.replace('/', '-').replace(' ', 'T')}.{ms_part}{tz_iso}"
                 conns.append({
                     "id": stable_id,
                     "metadata": {
@@ -321,7 +545,7 @@ def build_connections_payload():
                         "sourcePort": src_port,
                         "destinationPort": port,
                         "inboundIP": "127.0.0.1",
-                        "inboundPort": str(router.get("socks_port") or 1070),
+                        "inboundPort": in_port,
                         "inboundName": in_tag,
                         "inboundUser": "",
                         "host": "" if is_ip else host,
@@ -334,8 +558,8 @@ def build_connections_payload():
                         "remoteDestination": f"{host}:{port}",
                         "sniffHost": "" if is_ip else host,
                     },
-                    "upload": 0,
-                    "download": 0,
+                    "upload": conn_up,
+                    "download": conn_dn,
                     "start": start_iso,
                     "chains": list(reversed(chain)),
                     "rule": rtype,
@@ -349,7 +573,7 @@ def build_connections_payload():
         "downloadTotal": down_total,
         "uploadTotal": up_total,
         "connections": conns,
-        "memory": 0,
+        "memory": mem_bytes,
     }
 
 
@@ -404,6 +628,7 @@ async def handle_ws(reader, writer, path, key):
     await writer.drain()
 
     prev_stats = None
+    conn_session = {"start_epoch": time.time(), "base_socks": None, "base_totals": None, "first_seen": {}}
     last_log_pos = 0
     if os.path.exists(ROUTER_LOG):
         last_log_pos = max(0, os.path.getsize(ROUTER_LOG) - 4096)
@@ -435,10 +660,8 @@ async def handle_ws(reader, writer, path, key):
     try:
         while not SHOULD_QUIT and not drain_task.done():
             if path == "/traffic":
-                stats = read_guarded_json(STATS_DB, {}) or {}
                 now = time.time()
-                up_t = int(stats.get("up_total") or 0)
-                dn_t = int(stats.get("down_total") or 0)
+                up_t, dn_t = await asyncio.to_thread(query_live_xray_totals)
                 up_bps, dn_bps = 0, 0
                 if prev_stats is not None:
                     dt = max(0.5, now - prev_stats[0])
@@ -448,21 +671,12 @@ async def handle_ws(reader, writer, path, key):
                 writer.write(make_ws_frame(json.dumps({"up": up_bps, "down": dn_bps})))
                 await writer.drain()
             elif path == "/memory":
-                inuse = 12 * 1024 * 1024
-                stats = read_guarded_json(STATS_DB, {}) or {}
-                pid = stats.get("pid")
-                if pid and os.path.exists(f"/proc/{pid}/status"):
-                    try:
-                        with open(f"/proc/{pid}/status", "r") as pf:
-                            m = re.search(r"VmRSS:\s+(\d+)\s+kB", pf.read())
-                            if m:
-                                inuse = int(m.group(1)) * 1024
-                    except Exception:
-                        pass
+                inuse = await asyncio.to_thread(query_live_xray_memory)
                 writer.write(make_ws_frame(json.dumps({"inuse": inuse, "oslimit": 0})))
                 await writer.drain()
             elif path == "/connections":
-                writer.write(make_ws_frame(json.dumps(build_connections_payload())))
+                payload = await asyncio.to_thread(build_connections_payload, conn_session)
+                writer.write(make_ws_frame(json.dumps(payload)))
                 await writer.drain()
             elif path == "/logs":
                 if os.path.exists(ROUTER_LOG):
@@ -651,7 +865,7 @@ async def handle_client(reader, writer):
                 await php_helper_async("closeRouterConnections();")
                 await send_http(writer, 204, b"")
             else:
-                await send_http(writer, 200, build_connections_payload())
+                await send_http(writer, 200, await asyncio.to_thread(build_connections_payload))
         elif path.startswith("/connections/") and method == "DELETE":
             await send_http(writer, 204, b"")
         elif path == "/providers/proxies":
