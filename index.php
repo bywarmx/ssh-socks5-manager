@@ -65,6 +65,7 @@ if (isset($_GET['api'])) {
             }
             $router = loadRouterConfig();
             $router['runtime'] = getRouterRuntime($router);
+            if ($router['runtime']['status'] === 'running') ensureClashBridgeRunning($router);
             $router['desktop_sync'] = getDesktopSyncRuntime();
             $router['profiles'] = listRouterProfiles();
             echo json_encode([
@@ -73,6 +74,7 @@ if (isset($_GET['api'])) {
                 'router'         => $router,
                 'ping_cache'     => loadPingCache(),
                 'rule_providers' => loadRuleProvidersMeta(),
+                'geo_status'     => getGeoStatus(),
             ]);
             exit;
         }
@@ -190,15 +192,14 @@ if (isset($_GET['api'])) {
             $input = json_decode(file_get_contents('php://input'), true) ?: $_POST;
             $prev = loadRouterConfig();
             $cfg = saveRouterSettings($input);
-            $xrayChanged = (
-                $prev['listen_host'] !== $cfg['listen_host'] ||
-                (int) $prev['socks_port'] !== (int) $cfg['socks_port'] ||
-                (int) $prev['http_port'] !== (int) $cfg['http_port'] ||
-                $prev['global_target'] !== $cfg['global_target'] ||
-                ($prev['proxy_mode'] ?? 'rule') !== ($cfg['proxy_mode'] ?? 'rule') ||
-                !empty($prev['sniffer']) !== !empty($cfg['sniffer']) ||
-                !empty($prev['disable_quic']) !== !empty($cfg['disable_quic'])
-            );
+            $watchKeys = ['listen_host','socks_port','http_port','api_port','cn_port','global_target','proxy_mode','sniffer','disable_quic','udp_proxy','bypass_lan','common_ports_only','common_ports','dns_server','custom_dns_bypass','overwrite_rules','log_level','proxy_auth_user','proxy_auth_pass','wan_ac_black_ips','wan_ac_black_ports','custom_hosts','urltest_interval','urltest_url'];
+            $xrayChanged = false;
+            foreach ($watchKeys as $wk) {
+                if (($prev[$wk] ?? null) !== ($cfg[$wk] ?? null)) {
+                    $xrayChanged = true;
+                    break;
+                }
+            }
             $reloaded = $xrayChanged ? reloadRouterIfRunning() : false;
             echo json_encode(['ok' => true, 'router' => $cfg, 'reloaded' => $reloaded]);
             exit;
@@ -371,6 +372,105 @@ if (isset($_GET['api'])) {
                 'xray_config' => buildRouterXrayConfig($router),
                 'router_cfg'  => $router,
             ]);
+            exit;
+        }
+
+        if ($api === 'router_website_check') {
+            echo json_encode(['ok' => true, 'data' => websiteCheckRouter()]);
+            exit;
+        }
+
+        if ($api === 'router_flush_dns' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+            $reloaded = reloadRouterIfRunning();
+            appendTunnelLog(SOCKS_ROUTER_ID, 'Caché DNS y sesión de resolución reiniciada.');
+            echo json_encode(['ok' => true, 'reloaded' => $reloaded]);
+            exit;
+        }
+
+        if ($api === 'router_geo_update' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+            $geo = updateGeoAssets();
+            $reloaded = reloadRouterIfRunning();
+            echo json_encode(['ok' => true, 'geo_status' => $geo, 'reloaded' => $reloaded]);
+            exit;
+        }
+
+        if ($api === 'router_sub_save' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+            $input = json_decode(file_get_contents('php://input'), true) ?: $_POST;
+            $cfg = saveSubscription($input);
+            echo json_encode(['ok' => true, 'router' => $cfg]);
+            exit;
+        }
+
+        if ($api === 'router_sub_delete' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+            $input = json_decode(file_get_contents('php://input'), true) ?: $_POST;
+            $cfg = deleteSubscription((string) ($input['id'] ?? ''));
+            echo json_encode(['ok' => true, 'router' => $cfg]);
+            exit;
+        }
+
+        if ($api === 'router_sub_update' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+            $input = json_decode(file_get_contents('php://input'), true) ?: $_POST;
+            $res = updateSubscriptionNow((string) ($input['id'] ?? ''));
+            echo json_encode(array_merge(['ok' => true], $res));
+            exit;
+        }
+
+        if ($api === 'router_debug_snapshot') {
+            $snap = buildDebugSnapshot();
+            if (!empty($_GET['download'])) {
+                header('Content-Type: text/plain; charset=utf-8');
+                header('Content-Disposition: attachment; filename="openclash-debug-' . date('Ymd-His') . '.log"');
+                echo $snap;
+                exit;
+            }
+            echo json_encode(['ok' => true, 'snapshot' => $snap]);
+            exit;
+        }
+
+        if ($api === 'router_backup_export') {
+            $bundle = exportFullBackupBundle();
+            if (!empty($_GET['download'])) {
+                header('Content-Type: application/json; charset=utf-8');
+                header('Content-Disposition: attachment; filename="openclash-backup-' . date('Ymd-His') . '.json"');
+                echo json_encode($bundle, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+                exit;
+            }
+            echo json_encode(['ok' => true, 'backup' => $bundle]);
+            exit;
+        }
+
+        if ($api === 'router_backup_restore' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+            $input = json_decode(file_get_contents('php://input'), true) ?: $_POST;
+            $res = restoreFullBackupBundle($input);
+            echo json_encode(array_merge(['ok' => true], $res));
+            exit;
+        }
+
+        if ($api === 'router_yaml_export') {
+            $scope = strtolower(trim((string) ($_GET['scope'] ?? 'full')));
+            if (!in_array($scope, ['full', 'servers', 'rules'], true)) {
+                $scope = 'full';
+            }
+            $yaml = exportOpenClashYaml($scope);
+            if (!empty($_GET['download'])) {
+                header('Content-Type: text/yaml; charset=utf-8');
+                header('Content-Disposition: attachment; filename="openclash-' . $scope . '.yaml"');
+                echo $yaml;
+                exit;
+            }
+            echo json_encode(['ok' => true, 'scope' => $scope, 'yaml' => $yaml]);
+            exit;
+        }
+
+        if ($api === 'router_yaml_save' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+            $input = json_decode(file_get_contents('php://input'), true) ?: $_POST;
+            $yaml  = (string) ($input['yaml'] ?? '');
+            $scope = strtolower(trim((string) ($input['scope'] ?? 'full')));
+            if (!in_array($scope, ['full', 'servers', 'rules'], true)) {
+                $scope = 'full';
+            }
+            $res = importOpenClashYaml($yaml, $scope);
+            echo json_encode(array_merge(['ok' => true], $res));
             exit;
         }
 
@@ -1026,17 +1126,17 @@ async function doLogin(ev) {
   </div>
 
   <div class="view-bar">
-    <div class="seg-tabs" style="margin-bottom:0;">
-      <button type="button" class="seg-tab active" id="vtab-servers" onclick="switchView('servers')">Servidores (<span id="tab-srv-count">0</span>)</button>
-      <button type="button" class="seg-tab" id="vtab-openclash" onclick="switchView('openclash')" style="display:inline-flex;align-items:center;gap:7px;">
+    <div class="seg-tabs" style="margin-bottom:0; max-width:100%; overflow-x:auto; flex-wrap:wrap;">
+      <button type="button" class="seg-tab active" id="vtab-openclash" onclick="switchView('openclash')" style="display:inline-flex;align-items:center;gap:7px;">
         <span class="dot dot-stopped" id="oc-tab-dot"></span>
-        <span>OpenClash · Reglas</span>
-        <span class="beta-pill">Beta</span>
+        <span>Overviews</span>
       </button>
-      <button type="button" class="seg-tab" id="vtab-network" onclick="switchView('network')" style="display:inline-flex;align-items:center;gap:7px;">
-        <span class="dot dot-running" id="net-tab-dot"></span>
-        <span>Network (<span id="tab-net-count">0</span>)</span>
-      </button>
+      <button type="button" class="seg-tab" id="vtab-settings" onclick="switchView('settings')">Plugin Settings</button>
+      <button type="button" class="seg-tab" id="vtab-overwrite" onclick="switchView('overwrite')">Overwrite Settings</button>
+      <button type="button" class="seg-tab" id="vtab-subscribe" onclick="switchView('subscribe')">Config Subscribe</button>
+      <button type="button" class="seg-tab" id="vtab-config" onclick="switchView('config')">Config Manage</button>
+      <button type="button" class="seg-tab" id="vtab-servers" onclick="switchView('servers')">Servidores (<span id="tab-srv-count">0</span>)</button>
+      <button type="button" class="seg-tab" id="vtab-logs" onclick="switchView('logs')">Server Logs</button>
     </div>
     <span class="summary-pill" id="oc-mini-pill" style="display:none;">
       <span>Gateway:</span>
@@ -1044,7 +1144,14 @@ async function doLogin(ev) {
     </span>
   </div>
 
-  <div id="view-servers">
+  <div id="view-servers" style="display:none;">
+    <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px; flex-wrap:wrap;">
+      <span class="summary-pill">Puentes locales SSH (-D) y Xray (VLESS / Trojan / VMess URI o JSON)</span>
+      <div style="display:flex; gap:6px; flex-wrap:wrap;">
+        <button type="button" class="btn btn-sm" onclick="openYamlEditorModal('servers')">✎ Editar Servers YAML</button>
+        <button type="button" class="btn btn-primary btn-sm" onclick="openFormModal()">+ Nuevo Server</button>
+      </div>
+    </div>
     <div class="grid" id="tunnel-list"></div>
   </div>
 
@@ -1065,16 +1172,406 @@ async function doLogin(ev) {
           </div>
           <div class="myip-check-section">
             <div class="myip-section-title" style="font-size:16px; margin:4px 6px; padding-bottom:8px;">
-              <span>Regla Global (MATCH)</span>
-            </div>
-            <div style="padding:4px 8px 8px;">
-              <div style="font-size:12px; color:var(--text-secondary); margin-bottom:8px;">
-                Todo sitio o IP que no coincida con ninguna regla activa saldrá globalmente por este grupo o servidor:
+              <span>Website Check</span>
+              <div class="myip-toolbar">
+                <button type="button" class="oc-btn-outline" id="oc-webchk-btn" onclick="checkWebsites()">⚡ Test Sitios</button>
               </div>
-              <select id="oc-global-select" class="config-select" onchange="saveGlobalTarget()"></select>
+            </div>
+            <div class="myip-check-list" id="oc-webchk-box">
+              <div class="myip-check-item" style="min-height:66px; padding:8px;"><div class="ip-state_title">Google</div><div class="myip-status-result" style="min-height:auto;"><span class="sk-load-success">Listo</span></div></div>
+              <div class="myip-check-item" style="min-height:66px; padding:8px;"><div class="ip-state_title">YouTube</div><div class="myip-status-result" style="min-height:auto;"><span class="sk-load-success">Listo</span></div></div>
+              <div class="myip-check-item" style="min-height:66px; padding:8px;"><div class="ip-state_title">GitHub</div><div class="myip-status-result" style="min-height:auto;"><span class="sk-load-success">Listo</span></div></div>
+              <div class="myip-check-item" style="min-height:66px; padding:8px;"><div class="ip-state_title">Cloudflare</div><div class="myip-status-result" style="min-height:auto;"><span class="sk-load-success">Listo</span></div></div>
             </div>
           </div>
         </div>
+      </div>
+    </div>
+  </div>
+  <!-- 2. PLUGIN SETTINGS (todas las pestañas reales de settings.lua) -->
+  <div id="view-settings" style="display:none;">
+    <div class="oc">
+      <div class="oc-section-card" style="margin-top:0;">
+        <div class="oc-section-hdr">
+          <div class="oc-section-title">
+            <span>Plugin Settings · OpenClash v0.47.110</span>
+            <span class="oc-badge" id="ps-active-profile-badge">default</span>
+          </div>
+          <div style="display:flex; gap:6px; flex-wrap:wrap;">
+            <button type="button" class="btn btn-primary btn-sm" id="ps-save-btn" onclick="savePluginSettings()">Commit &amp; Apply Settings</button>
+          </div>
+        </div>
+
+        <div class="seg-tabs" style="margin-bottom:14px; max-width:100%; overflow-x:auto; flex-wrap:wrap;">
+          <button type="button" class="seg-tab active" id="pstab-op" onclick="switchPluginTab('op')">Operation Mode</button>
+          <button type="button" class="seg-tab" id="pstab-traffic" onclick="switchPluginTab('traffic')">Traffic Control</button>
+          <button type="button" class="seg-tab" id="pstab-dns" onclick="switchPluginTab('dns')">DNS Settings</button>
+          <button type="button" class="seg-tab" id="pstab-bw" onclick="switchPluginTab('bw')">Black&amp;White</button>
+          <button type="button" class="seg-tab" id="pstab-dash" onclick="switchPluginTab('dash')">Dashboard Settings</button>
+          <button type="button" class="seg-tab" id="pstab-ipv6" onclick="switchPluginTab('ipv6')">IPv6 Settings</button>
+          <button type="button" class="seg-tab" id="pstab-geo" onclick="switchPluginTab('geo')">Rules &amp; GEO Update</button>
+          <button type="button" class="seg-tab" id="pstab-auto" onclick="switchPluginTab('auto')">Auto Restart</button>
+          <button type="button" class="seg-tab" id="pstab-dev" onclick="switchPluginTab('dev')">Developer &amp; Debug</button>
+        </div>
+
+        <!-- Operation Mode -->
+        <div id="ps-pane-op" class="form-grid">
+          <div>
+            <label>Proxy Mode</label>
+            <select id="ps-proxy-mode">
+              <option value="rule">Rule Proxy Mode</option>
+              <option value="global">Global Proxy Mode</option>
+              <option value="direct">Direct Proxy Mode</option>
+            </select>
+          </div>
+          <div>
+            <label>Log Level (Xray Core)</label>
+            <select id="ps-log-level">
+              <option value="warning">warning (Recomendado)</option>
+              <option value="info">info</option>
+              <option value="debug">debug</option>
+              <option value="error">error</option>
+              <option value="none">none</option>
+            </select>
+          </div>
+          <div>
+            <label>Delay Start (s)</label>
+            <input type="number" id="ps-delay-start" min="0" value="0">
+          </div>
+          <div>
+            <label>Log Size (KB)</label>
+            <input type="number" id="ps-log-size" min="64" value="1024">
+          </div>
+          <div class="full" style="display:flex; flex-direction:column; gap:8px; padding-top:4px;">
+            <div class="check-row"><input type="checkbox" id="ps-udp"><label for="ps-udp">Proxy UDP Traffics</label></div>
+            <div class="check-row"><input type="checkbox" id="ps-sniffer"><label for="ps-sniffer">Enable Sniffer (TLS/HTTP/QUIC)</label></div>
+            <div class="check-row"><input type="checkbox" id="ps-auto-sys"><label for="ps-auto-sys">Sincronizar Proxy del Sistema (GNOME / PC)</label></div>
+          </div>
+        </div>
+
+        <!-- Traffic Control -->
+        <div id="ps-pane-traffic" class="form-grid" style="display:none;">
+          <div>
+            <label>China IP Route</label>
+            <select id="ps-china-ip">
+              <option value="0">Disable</option>
+              <option value="1">Bypass Mainland China</option>
+              <option value="2">Bypass Overseas</option>
+            </select>
+          </div>
+          <div>
+            <label>Mix/SOCKS Listen IP (Intranet / LAN)</label>
+            <input type="text" id="ps-listen-host" placeholder="127.0.0.1">
+          </div>
+          <div class="full" style="display:flex; flex-direction:column; gap:8px;">
+            <div class="check-row"><input type="checkbox" id="ps-disable-quic"><label for="ps-disable-quic">Disable QUIC (Rechazar UDP:443 en YouTube/Chrome)</label></div>
+            <div class="check-row"><input type="checkbox" id="ps-bypass-lan"><label for="ps-bypass-lan">Bypass LAN / Redes Privadas (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16)</label></div>
+            <div class="check-row"><input type="checkbox" id="ps-router-self"><label for="ps-router-self">Router-Self Proxy</label></div>
+            <div class="check-row"><input type="checkbox" id="ps-skip-proxy"><label for="ps-skip-proxy">Skip Proxy Address (Evitar bucle hacia el VPS)</label></div>
+            <div class="check-row"><input type="checkbox" id="ps-common-only"><label for="ps-common-only">Common Ports Proxy Mode (Solo puertos comunes, bloquea P2P)</label></div>
+          </div>
+          <div class="full">
+            <label>Lista de Common Ports</label>
+            <input type="text" id="ps-common-ports" placeholder="21,22,23,53,80,123,143,443,465,587,853,993,995,8080,8443">
+          </div>
+        </div>
+
+        <!-- DNS Settings -->
+        <div id="ps-pane-dns" class="form-grid" style="display:none;">
+          <div>
+            <label>Specify Upstream DNS Server</label>
+            <input type="text" id="ps-dns-server" placeholder="1.1.1.1">
+            <div class="preset-row">
+              <span class="preset" onclick="document.getElementById('ps-dns-server').value='1.1.1.1'">1.1.1.1</span>
+              <span class="preset" onclick="document.getElementById('ps-dns-server').value='8.8.8.8'">8.8.8.8</span>
+              <span class="preset" onclick="document.getElementById('ps-dns-server').value='9.9.9.9'">9.9.9.9</span>
+            </div>
+          </div>
+          <div>
+            <label>Fake-IP Range (IPv4 CIDR)</label>
+            <input type="text" id="ps-fakeip-range" value="198.18.0.1/16">
+          </div>
+          <div class="full">
+            <div class="check-row"><input type="checkbox" id="ps-respect"><label for="ps-respect">DNS Proxy Respect Rules (respect-rules)</label></div>
+          </div>
+          <div class="full">
+            <label>Custom Domain DNS Bypass (Lista directa sin proxy, uno por línea)</label>
+            <textarea id="ps-custom-dns-bypass" rows="5" placeholder="ntp.org&#10;mi-red-local.lan"></textarea>
+          </div>
+          <div class="full">
+            <button type="button" class="btn btn-sm" onclick="flushDnsCache()">↻ Flush DNS Cache</button>
+          </div>
+        </div>
+
+        <!-- Black&White -->
+        <div id="ps-pane-bw" class="form-grid" style="display:none;">
+          <div>
+            <label>Access Control Mode</label>
+            <select id="ps-wan-ac-mode">
+              <option value="0">Black List Mode (Bypass IPs/Ports listados)</option>
+              <option value="1">White List Mode</option>
+            </select>
+          </div>
+          <div>
+            <label>WAN Bypassed Port List (separados por espacio o coma)</label>
+            <input type="text" id="ps-wan-black-ports" placeholder="Ej. 22 3389 51820">
+          </div>
+          <div class="full">
+            <label>WAN Bypassed Host / IP-CIDR List (siempre directo sin proxy)</label>
+            <textarea id="ps-wan-black-ips" rows="5" placeholder="192.168.100.0/24&#10;1.0.0.1"></textarea>
+          </div>
+        </div>
+
+        <!-- Dashboard Settings -->
+        <div id="ps-pane-dash" class="form-grid" style="display:none;">
+          <div>
+            <label>Default Dashboard</label>
+            <select id="ps-default-dash">
+              <option value="zashboard">Zashboard</option>
+              <option value="metacubexd">Metacubexd</option>
+              <option value="yacd">Yacd</option>
+              <option value="dashboard">Dashboard (Razord)</option>
+            </select>
+          </div>
+          <div>
+            <label>Control Panel Port (cn_port Clash API)</label>
+            <input type="number" id="ps-cn-port" min="1024" max="65535" value="9090">
+          </div>
+          <div>
+            <label>Internal Xray gRPC API Port</label>
+            <input type="number" id="ps-api-port" min="1024" max="65535" value="10085">
+          </div>
+          <div>
+            <label>Dashboard Secret</label>
+            <input type="text" id="ps-secret" placeholder="Sin clave">
+          </div>
+          <div>
+            <label>Public Dashboard Domain (Opcional)</label>
+            <input type="text" id="ps-db-domain" placeholder="example.com">
+          </div>
+          <div>
+            <label>Public Dashboard Port (0 = OFF)</label>
+            <input type="number" id="ps-db-port" min="0" max="65535" value="0">
+          </div>
+          <div class="check-row" style="align-self:end; padding-bottom:6px;">
+            <input type="checkbox" id="ps-db-ssl"><label for="ps-db-ssl">Public Dashboard SSL Enabled</label>
+          </div>
+        </div>
+
+        <!-- IPv6 Settings -->
+        <div id="ps-pane-ipv6" class="form-grid" style="display:none;">
+          <div class="full" style="display:flex; flex-direction:column; gap:10px;">
+            <div class="check-row"><input type="checkbox" id="ps-ipv6"><label for="ps-ipv6">Proxy IPv6 Traffic</label></div>
+            <div class="check-row"><input type="checkbox" id="ps-ipv6-dns"><label for="ps-ipv6-dns">IPv6 DNS Resolve</label></div>
+          </div>
+        </div>
+
+        <!-- GEO & Rules Update -->
+        <div id="ps-pane-geo" class="form-grid" style="display:none;">
+          <div class="oc-row-item">
+            <div><b>GeoIP.dat</b><div class="oc-sub" id="ps-geoip-info">--</div></div>
+          </div>
+          <div class="oc-row-item">
+            <div><b>GeoSite.dat</b><div class="oc-sub" id="ps-geosite-info">--</div></div>
+          </div>
+          <div>
+            <label>Custom GeoIP.dat URL</label>
+            <input type="text" id="ps-geoip-url">
+          </div>
+          <div>
+            <label>Custom GeoSite.dat URL</label>
+            <input type="text" id="ps-geosite-url">
+          </div>
+          <div class="full" style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button type="button" class="btn btn-primary btn-sm" id="ps-geo-btn" onclick="updateGeoNow()">↻ Update GeoIP &amp; GeoSite Now</button>
+            <button type="button" class="btn btn-sm" onclick="applyReyreTemplate('reyre-k')">↻ Aplicar Pack REYRE-K</button>
+            <button type="button" class="btn btn-sm" onclick="applyReyreTemplate('reyre-s')">↻ Aplicar Pack REYRE-S</button>
+          </div>
+        </div>
+
+        <!-- Auto Restart -->
+        <div id="ps-pane-auto" class="form-grid" style="display:none;">
+          <div class="full"><div class="check-row"><input type="checkbox" id="ps-auto-restart"><label for="ps-auto-restart">Auto Restart OpenClash Core</label></div></div>
+          <div>
+            <label>Restart Time (Every Week)</label>
+            <select id="ps-restart-week">
+              <option value="*">Every Day</option>
+              <option value="1">Every Monday</option>
+              <option value="2">Every Tuesday</option>
+              <option value="3">Every Wednesday</option>
+              <option value="4">Every Thursday</option>
+              <option value="5">Every Friday</option>
+              <option value="6">Every Saturday</option>
+              <option value="0">Every Sunday</option>
+            </select>
+          </div>
+          <div>
+            <label>Restart Hour (0-23)</label>
+            <input type="number" id="ps-restart-hour" min="0" max="23" value="4">
+          </div>
+        </div>
+
+        <!-- Developer & Debug -->
+        <div id="ps-pane-dev" style="display:none;">
+          <div style="display:flex; gap:8px; margin-bottom:10px; flex-wrap:wrap;">
+            <button type="button" class="btn btn-primary btn-sm" onclick="loadDebugSnapshot()">Generar Debug Report</button>
+            <button type="button" class="btn btn-sm" onclick="window.open('?api=router_debug_snapshot&download=1','_blank')">Descargar Debug .log</button>
+            <button type="button" class="btn btn-sm" onclick="copyText('ps-debug-box')">Copiar Debug</button>
+          </div>
+          <pre class="codebox" id="ps-debug-box" style="max-height:360px;">Pulsa "Generar Debug Report" para inspeccionar el estado completo de OpenClash y Xray JSON.</pre>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 3. OVERWRITE SETTINGS (config-overwrite.lua completo) -->
+  <div id="view-overwrite" style="display:none;">
+    <div class="oc">
+      <div class="oc-section-card" style="margin-top:0;">
+        <div class="oc-section-hdr">
+          <div class="oc-section-title">
+            <span>Overwrite Settings · Sobreescritura en Vivo</span>
+          </div>
+          <button type="button" class="btn btn-primary btn-sm" onclick="saveOverwriteSettings()">Guardar Overwrite Settings</button>
+        </div>
+        <div class="seg-tabs" style="margin-bottom:14px; max-width:100%; overflow-x:auto;">
+          <button type="button" class="seg-tab active" id="owtab-gen" onclick="switchOwTab('gen')">General Settings</button>
+          <button type="button" class="seg-tab" id="owtab-dns" onclick="switchOwTab('dns')">DNS &amp; Custom Hosts</button>
+          <button type="button" class="seg-tab" id="owtab-meta" onclick="switchOwTab('meta')">Meta / Smart Settings</button>
+          <button type="button" class="seg-tab" id="owtab-rules" onclick="switchOwTab('rules')">Rules Setting</button>
+        </div>
+
+        <div id="ow-pane-gen" class="form-grid">
+          <div><label>SOCKS5 Port</label><input type="number" id="ow-socks-port" min="1024" max="65535" value="1070"></div>
+          <div><label>HTTP(S) / Mix Port (0 = OFF)</label><input type="number" id="ow-http-port" min="0" max="65535" value="7890"></div>
+          <div><label>Mix/SOCKS Auth Username (Opcional)</label><input type="text" id="ow-auth-user" placeholder="Vacío = sin clave"></div>
+          <div><label>Mix/SOCKS Auth Password (Opcional)</label><input type="text" id="ow-auth-pass" placeholder="Contraseña"></div>
+          <div><label>URL-Test Tolerance (ms)</label><input type="number" id="ow-tolerance" min="0" value="0"></div>
+          <div><label>URL-Test Interval (s)</label><input type="number" id="ow-interval" min="10" value="30"></div>
+          <div class="full">
+            <label>URL-Test Address Modify</label>
+            <input type="text" id="ow-test-url" placeholder="https://www.gstatic.com/generate_204">
+          </div>
+        </div>
+
+        <div id="ow-pane-dns" class="form-grid" style="display:none;">
+          <div>
+            <label>Fake-IP-Filter Mode</label>
+            <select id="ow-fakeip-mode">
+              <option value="blacklist">Blacklist Mode</option>
+              <option value="whitelist">Whitelist Mode</option>
+              <option value="rule">Rule Mode</option>
+            </select>
+          </div>
+          <div class="full">
+            <label>Custom Hosts (uno por línea: IP dominio, ej. 127.0.0.1 mi.dev.local)</label>
+            <textarea id="ow-custom-hosts" rows="7" placeholder="127.0.0.1 mi-servidor.local&#10;192.168.1.10 router.lan" style="font-family: ui-monospace, Menlo, monospace; font-size:12px;"></textarea>
+          </div>
+        </div>
+
+        <div id="ow-pane-meta" class="form-grid" style="display:none;">
+          <div>
+            <label>Global User-Agent</label>
+            <select id="ow-global-ua">
+              <option value="0">Disable</option>
+              <option value="clash.meta/1.19.20">clash.meta/1.19.20</option>
+              <option value="clash-verge/v2.4.5">clash-verge/v2.4.5</option>
+              <option value="Clash">Clash</option>
+            </select>
+          </div>
+          <div>
+            <label>Geodata Loader Mode</label>
+            <select id="ow-geo-loader">
+              <option value="standard">Standard</option>
+              <option value="memconservative">Memconservative</option>
+            </select>
+          </div>
+          <div class="full" style="display:flex; flex-direction:column; gap:8px;">
+            <div class="check-row"><input type="checkbox" id="ow-tcp-concurrent"><label for="ow-tcp-concurrent">Enable TCP Concurrent</label></div>
+            <div class="check-row"><input type="checkbox" id="ow-unified-delay"><label for="ow-unified-delay">Enable Unified Delay</label></div>
+          </div>
+        </div>
+
+        <div id="ow-pane-rules" style="display:none;">
+          <label>Custom Rules Overwrite (Prioridad máxima, formato Clash línea por línea)</label>
+          <textarea id="ps-overwrite-rules" rows="10" placeholder="DOMAIN-SUFFIX,chatgpt.com,Proxy&#10;DOMAIN-KEYWORD,whatsapp,DIRECT&#10;IP-CIDR,1.1.1.1/32,DIRECT" style="font-family: ui-monospace, Menlo, monospace; font-size:12px;"></textarea>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 4. CONFIG SUBSCRIBE (config-subscribe.lua completo) -->
+  <div id="view-subscribe" style="display:none;">
+    <div class="oc">
+      <div class="oc-section-card" style="margin-top:0;">
+        <div class="oc-section-hdr">
+          <div class="oc-section-title"><span>Config Subscribe · Suscripciones Clash YAML</span></div>
+          <div style="display:flex; gap:8px; align-items:center;">
+            <label class="check-row" style="margin:0;"><input type="checkbox" id="sub-auto-upd" onchange="savePluginSettingsQuick()"><span>Auto Update</span></label>
+            <input type="number" id="sub-interval" value="60" min="5" style="width:76px; height:28px;" title="Intervalo (min)">
+          </div>
+        </div>
+        <div class="form-grid" style="margin-bottom:14px;">
+          <div>
+            <label>Config Alias / Nombre Perfil *</label>
+            <input type="text" id="sub-name" placeholder="Mi Proveedor Clash">
+          </div>
+          <div>
+            <label>Subscribe Address (URL Clash YAML) *</label>
+            <input type="text" id="sub-url" placeholder="https://example.com/sub.yaml">
+          </div>
+          <div class="full" style="display:flex; justify-content:flex-end;">
+            <button type="button" class="btn btn-primary btn-sm" onclick="saveSubscription()">+ Add Config Subscription</button>
+          </div>
+        </div>
+        <div class="oc-row-list" id="ps-subs-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 5. CONFIG MANAGE (config.lua completo) -->
+  <div id="view-config" style="display:none;">
+    <div class="oc">
+      <div class="oc-section-card" style="margin-top:0;">
+        <div class="oc-section-hdr">
+          <div class="oc-section-title"><span>Config Manage · Perfiles &amp; Backups</span></div>
+          <div style="display:flex; gap:6px; flex-wrap:wrap;">
+            <label class="btn btn-primary btn-sm" style="margin:0; cursor:pointer;">
+              ↑ Upload Config (.yaml)
+              <input type="file" id="cm-yaml-upload" accept=".yaml,.yml,.txt" style="display:none;" onchange="uploadLocalYamlFile(event)">
+            </label>
+            <button type="button" class="btn btn-sm" onclick="openProfileModal()">+ Guardar Perfil Actual</button>
+            <button type="button" class="btn btn-sm" onclick="window.open('?api=router_backup_export&download=1','_blank')">⬇ Backup Completo (.json)</button>
+            <label class="btn btn-sm" style="margin:0; cursor:pointer;">
+              ⬆ Restore Backup (.json)
+              <input type="file" accept=".json" style="display:none;" onchange="restoreBackupFile(event)">
+            </label>
+          </div>
+        </div>
+        <div class="net-table-wrap">
+          <table class="net-table">
+            <thead>
+              <tr>
+                <th>Config File</th>
+                <th>Estado</th>
+                <th>Reglas / Grupos</th>
+                <th>Modificado</th>
+                <th>Acciones</th>
+              </tr>
+            </thead>
+            <tbody id="cm-profiles-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="oc-section-card">
+        <div class="oc-section-hdr" style="margin-bottom:8px;">
+          <div class="oc-section-title">
+            <span>Regla Global (MATCH)</span>
+            <span class="oc-badge">También seleccionable en Yacd / Metacubexd (#/proxies)</span>
+          </div>
+        </div>
+        <select id="oc-global-select" class="config-select" onchange="saveGlobalTarget()"></select>
       </div>
 
       <div class="oc-section-card">
@@ -1095,55 +1592,38 @@ async function doLogin(ev) {
         <div class="oc-section-hdr">
           <div class="oc-section-title">
             <span>Reglas por Servicio / Categoría</span>
-            <span class="oc-badge">Switch + Selector directo (arriba → abajo)</span>
+            <span class="oc-badge">Selecciona qué servidor aplica aquí o en Yacd (#/proxies)</span>
           </div>
-          <button type="button" class="oc-btn-navy" onclick="openRuleModal()">+ Nueva Regla / Pack REYRE</button>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button type="button" class="oc-btn-outline" onclick="openYamlEditorModal('rules')">✎ Editar Reglas YAML</button>
+            <button type="button" class="oc-btn-navy" onclick="openRuleModal()">+ Nueva Regla / Pack REYRE</button>
+          </div>
         </div>
         <div class="oc-row-list" id="oc-rules-list"></div>
       </div>
     </div>
   </div>
 
-  <div id="view-network" style="display:none;">
-    <div class="net-toolbar">
-      <input type="text" id="net-search" placeholder="Filtrar dominio o IP (ej. youtube, facebook, workers.dev)..." oninput="renderNetwork()">
-      <select id="net-filter-server" onchange="renderNetwork()">
-        <option value="">Todos los servidores</option>
-      </select>
-      <select id="net-filter-rule" onchange="renderNetwork()">
-        <option value="">Todas las reglas</option>
-      </select>
-      <div style="display:flex; gap:6px;">
-        <button class="btn btn-sm btn-toggle-stop" id="net-pause-btn" onclick="toggleNetworkPause()" title="Pausar monitoreo Network">⏸ Pausar</button>
-        <button class="btn btn-sm" id="net-refresh-btn" onclick="refreshNetwork()" title="Recargar peticiones">↻</button>
-        <button class="btn btn-sm btn-toggle-stop" onclick="clearNetworkLogs()">Limpiar</button>
+  <!-- 6. SERVER LOGS (log.lua completo) -->
+  <div id="view-logs" style="display:none;">
+    <div class="oc">
+      <div class="oc-section-card" style="margin-top:0;">
+        <div class="oc-section-hdr">
+          <div class="oc-section-title"><span>Server &amp; Core Logs</span></div>
+          <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+            <select id="ps-log-target" class="oc-select-sm" onchange="loadInlineLogs()"></select>
+            <button type="button" class="btn btn-sm" onclick="loadInlineLogs()">↻ Recargar</button>
+            <button type="button" class="btn btn-sm" onclick="copyText('ps-logs-box')">Copiar</button>
+            <button type="button" class="btn btn-sm btn-toggle-stop" onclick="clearNetworkQuick().then(loadInlineLogs)">Limpiar</button>
+          </div>
+        </div>
+        <pre class="codebox" id="ps-logs-box" style="max-height:480px; margin-bottom:0;"></pre>
       </div>
     </div>
-    <div class="net-summary" id="net-summary"></div>
-    <div class="net-table-wrap">
-      <table class="net-table">
-        <colgroup>
-          <col style="width:74px;">
-          <col style="width:58px;">
-          <col>
-          <col style="width:142px;">
-          <col style="width:168px;">
-          <col style="width:82px;">
-        </colgroup>
-        <thead>
-          <tr>
-            <th>Hora</th>
-            <th>Proto</th>
-            <th>Dominio / Destino</th>
-            <th>Regla aplicada</th>
-            <th>Servidor / Salida</th>
-            <th></th>
-          </tr>
-        </thead>
-        <tbody id="net-tbody"></tbody>
-      </table>
-    </div>
   </div>
+
+
+
 </div>
 
 <!-- Modal Crear/Editar -->
@@ -1167,8 +1647,12 @@ async function doLogin(ev) {
         </div>
 
         <div class="full" id="xray-fields" style="display:none;">
-          <label>Enlace URI (vless://, trojan:// o vmess://) <span id="uri-hint" style="color:var(--muted)">*</span></label>
-          <textarea id="f-uri" rows="3" placeholder="vless://uuid@ip:443?security=tls&sni=...#Nombre" oninput="onUriInput()"></textarea>
+          <label>Enlace URI o Config JSON (vless://, trojan://, vmess:// o Xray JSON) <span id="uri-hint" style="color:var(--muted)">*</span></label>
+          <textarea id="f-uri" rows="5" placeholder="vless://uuid@ip:443?security=tls&sni=...#Nombre&#10;o pega directamente tu JSON completo / outbound JSON de VLESS o Xray" oninput="onUriInput()" style="font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px;"></textarea>
+          <div class="preset-row">
+            <span class="preset" onclick="formatXrayJsonField()">Formatear JSON</span>
+            <span class="preset" onclick="insertXrayJsonExample()">Ejemplo VLESS JSON</span>
+          </div>
         </div>
 
         <div id="ssh-host-wrap">
@@ -1475,6 +1959,34 @@ async function doLogin(ev) {
   </div>
 </div>
 
+<!-- Modal Editor YAML OpenClash (Servers + Reglas) -->
+<div class="backdrop" id="yaml-editor-modal">
+  <div class="modal" style="max-width:860px;">
+    <div class="modal-hdr">
+      <h2 id="yaml-editor-title">Editor YAML OpenClash (Servers y Reglas)</h2>
+      <button class="close-btn" onclick="closeModal('yaml-editor-modal')">&times;</button>
+    </div>
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; gap:8px; flex-wrap:wrap;">
+      <div class="seg-tabs" style="margin-bottom:0;">
+        <button type="button" class="seg-tab active" id="yaml-tab-full" onclick="openYamlEditorModal('full')">Todo (YAML)</button>
+        <button type="button" class="seg-tab" id="yaml-tab-servers" onclick="openYamlEditorModal('servers')">Servers (proxies)</button>
+        <button type="button" class="seg-tab" id="yaml-tab-rules" onclick="openYamlEditorModal('rules')">Reglas &amp; Grupos</button>
+      </div>
+      <div style="display:flex; gap:6px; flex-wrap:wrap;">
+        <button type="button" class="btn btn-sm" onclick="copyYamlEditor()">Copiar YAML</button>
+        <button type="button" class="btn btn-sm" onclick="downloadYamlEditor()">Descargar .yaml</button>
+        <button type="button" class="btn btn-sm" onclick="openRawConfigModal()">Ver Xray JSON / PAC</button>
+      </div>
+    </div>
+    <textarea id="yaml-editor-box" rows="20" spellcheck="false" style="font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size:12px; line-height:1.45; white-space:pre; overflow-wrap:normal; overflow-x:auto;"></textarea>
+    <div id="yaml-editor-err" style="display:none; margin-top:8px; padding:8px 10px; border-radius:6px; background:rgba(220,38,38,.08); border:1px solid rgba(220,38,38,.35); color:var(--red); font-size:12px;"></div>
+    <div class="modal-ftr">
+      <button type="button" class="btn" onclick="closeModal('yaml-editor-modal')">Cancelar</button>
+      <button type="button" class="btn btn-primary" id="save-yaml-btn" onclick="saveYamlEditor()">Guardar y Aplicar YAML</button>
+    </div>
+  </div>
+</div>
+
 <!-- Modal Config Raw Xray/Router -->
 <div class="backdrop" id="raw-config-modal">
   <div class="modal" style="max-width:740px;">
@@ -1503,10 +2015,13 @@ let pingCache = {};
 let ruleProvidersCache = [];
 let myIpCache = null;
 let rawConfigCache = null;
+let geoStatusCache = null;
+let activePluginTab = 'op';
 let networkCache = {events: [], total: 0, by_server: [], by_rule: {}};
 let filteredNetworkCache = [];
 let networkPaused = false;
-let currentView = localStorage.getItem('socks_mgr_view') || 'servers';
+let currentView = localStorage.getItem('socks_mgr_view') || 'openclash';
+let yamlEditorScope = 'full';
 let ocTheme = localStorage.getItem('oc-theme') || 'light';
 
 function applyOcTheme() {
@@ -1558,30 +2073,31 @@ async function refreshList() {
     routerCache = data.router || null;
     pingCache = data.ping_cache || {};
     ruleProvidersCache = data.rule_providers || [];
+    geoStatusCache = data.geo_status || null;
     renderTunnels(data.tunnels);
     if (routerCache) {
       renderOpenClash(routerCache);
     }
-    if (currentView === 'network' && !networkPaused) {
-      await refreshNetwork();
-    }
+
   } catch (e) {
     toast('Error: ' + e.message);
   }
 }
 
 function switchView(view) {
-  currentView = ['openclash', 'network'].includes(view) ? view : 'servers';
+  const validViews = ['openclash', 'settings', 'overwrite', 'subscribe', 'config', 'servers', 'logs'];
+  currentView = validViews.includes(view) ? view : 'openclash';
   localStorage.setItem('socks_mgr_view', currentView);
-  document.getElementById('vtab-servers').classList.toggle('active', currentView === 'servers');
-  document.getElementById('vtab-openclash').classList.toggle('active', currentView === 'openclash');
-  document.getElementById('vtab-network').classList.toggle('active', currentView === 'network');
-  document.getElementById('view-servers').style.display = currentView === 'servers' ? 'block' : 'none';
-  document.getElementById('view-openclash').style.display = currentView === 'openclash' ? 'block' : 'none';
-  document.getElementById('view-network').style.display = currentView === 'network' ? 'block' : 'none';
+  ['openclash', 'settings', 'overwrite', 'subscribe', 'config', 'servers', 'logs'].forEach(v => {
+    const t = document.getElementById('vtab-' + v);
+    const b = document.getElementById('view-' + v);
+    if (t) t.classList.toggle('active', currentView === v);
+    if (b) b.style.display = currentView === v ? 'block' : 'none';
+  });
   applyOcTheme();
-  if (currentView === 'network' && !networkPaused) {
-    refreshNetwork();
+  if (['settings', 'overwrite', 'subscribe', 'config', 'logs'].includes(currentView) && routerCache) {
+    populatePluginSettings(routerCache);
+    if (currentView === 'logs') loadInlineLogs();
   }
 }
 
@@ -1855,7 +2371,7 @@ function renderOpenClash(r) {
                       <div class="subscription-overwrite-tags">
                         <span class="subscription-overwrite-tag type-file" style="cursor:pointer;" onclick="applyReyreTemplate('reyre-k')">reyre-k.yaml</span>
                         <span class="subscription-overwrite-tag type-http" style="cursor:pointer;" onclick="applyReyreTemplate('reyre-s')">reyre-s.yaml</span>
-                        <span class="subscription-overwrite-tag" style="cursor:pointer;" onclick="openRawConfigModal()">JSON Core</span>
+                        <span class="subscription-overwrite-tag" style="cursor:pointer;" onclick="openYamlEditorModal('full')">Editar YAML</span>
                       </div>
                     </div>
                   </div>
@@ -1870,7 +2386,7 @@ function renderOpenClash(r) {
                   <button type="button" class="icon-btn action-btn" title="SwiTch perfil" onclick="switchProfileSelected()">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="17 1 21 5 17 9"></polyline><path d="M3 11V9a4 4 0 0 1 4-4h14"></path><polyline points="7 23 3 19 7 15"></polyline><path d="M21 13v2a4 4 0 0 1-4 4H3"></path></svg>
                   </button>
-                  <button type="button" class="icon-btn action-btn" title="Ver Config JSON" onclick="openRawConfigModal()">
+                  <button type="button" class="icon-btn action-btn" title="Editar YAML (Servers y Reglas)" onclick="openYamlEditorModal('full')">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path></svg>
                   </button>
                   <button type="button" class="icon-btn action-btn" title="Guardar perfil actual" onclick="openProfileModal()">
@@ -1885,64 +2401,67 @@ function renderOpenClash(r) {
 
       <!-- Right Main Card (estilo exacto status.htm) -->
       <div class="main-card">
-        <!-- Row 1: Control Panel & Mix Proxy -->
+        <!-- Row 1: Control Panel & Mix Proxy (status.htm exacto) -->
         <div class="card-row dual-cards">
           <div class="sub-card">
-            <div class="card-title">Control Panel (SOCKS5)</div>
+            <div class="card-title">Control Panel</div>
             <div class="card-content">
               <div class="card-value">
-                <span class="value-indicator" style="width:100%;"><b>${esc(r.listen_host)}:${r.socks_port}</b></span>
+                <span class="value-indicator" style="width:100%;"><b style="color:var(--success-color);">${esc(r.listen_host)}:${r.cn_port || 9090}</b></span>
               </div>
             </div>
             <div class="card-actions">
-              <button type="button" class="icon-btn copy-btn" title="Copiar SOCKS5 URI" onclick="copyRaw('${esc(socksUri)}')">
+              <button type="button" class="icon-btn copy-btn" title="Copy Address" onclick="copyControlPanelUrl()">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
               </button>
-              <button type="button" class="icon-btn action-btn" title="Configurar puertos" onclick="openRouterPortsModal()">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
+              <button type="button" class="icon-btn copy-btn" title="Copy Secret" onclick="copyRaw('${esc(r.dashboard_secret || '')}', '${r.dashboard_secret ? 'Secret copiado' : 'No control panel secret set'}')">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><circle cx="12" cy="16" r="1"></circle><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
               </button>
             </div>
           </div>
           <div class="sub-card">
-            <div class="card-title">Mix Proxy (HTTP / PAC)</div>
+            <div class="card-title">Mix Proxy</div>
             <div class="card-content">
               <div class="card-value">
-                <span class="value-indicator" style="width:100%;"><b>${httpPort > 0 ? esc(r.listen_host + ':' + httpPort) : 'Desactivado'}</b></span>
+                <span class="value-indicator" style="width:100%;"><b style="color:var(--success-color);">${esc(r.listen_host)}:${httpPort > 0 ? httpPort : r.socks_port}</b></span>
               </div>
             </div>
             <div class="card-actions">
-              ${httpUri ? `<button type="button" class="icon-btn copy-btn" title="Copiar HTTP Proxy" onclick="copyRaw('${esc(httpUri)}')">
+              <button type="button" class="icon-btn copy-btn" title="Copy Address" onclick="copyRaw('${esc(httpUri || socksUri)}')">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
-              </button>` : ''}
+              </button>
               <button type="button" class="icon-btn action-btn" title="Get PAC Config" onclick="downloadPacConfig()">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"></path><path d="M2 12h20"></path></svg>
+              </button>
+              <button type="button" class="icon-btn copy-btn" title="Copy Auth Info" onclick="copyRaw('${esc((r.proxy_auth_user || '') + ':' + (r.proxy_auth_pass || ''))}', '${r.proxy_auth_user ? 'Proxy auth info copiada' : 'No proxy auth info set'}')">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><circle cx="12" cy="16" r="1"></circle><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
               </button>
             </div>
           </div>
         </div>
 
-        <!-- Row 2: Control Panel Dashboards -->
+        <!-- Row 2: Control Panel (4 Dashboards oficiales OpenClash) -->
         <div class="card-row full-width">
           <div class="sub-card dashboard-container">
             <div class="card-title">Control Panel</div>
             <div class="dashboard-buttons">
-              <button type="button" class="dashboard-btn" onclick="switchView('network')">Network</button>
-              <button type="button" class="dashboard-btn" onclick="pingAllTunnels()">Ping 204</button>
-              <button type="button" class="dashboard-btn" onclick="openTestModal('__router__')" ${rt.socks_open ? '' : 'disabled'}>Probar cURL</button>
-              <button type="button" class="dashboard-btn" onclick="openRawConfigModal()">Ver Config</button>
+              <button type="button" class="dashboard-btn" onclick="openExternalDashboard('yacd')">Yacd</button>
+              <button type="button" class="dashboard-btn" onclick="openExternalDashboard('metacubexd')">Metacubexd</button>
+              <button type="button" class="dashboard-btn" onclick="openExternalDashboard('zashboard')">Zashboard</button>
+              <button type="button" class="dashboard-btn" onclick="openExternalDashboard('dashboard')">Dashboard</button>
             </div>
           </div>
         </div>
 
-        <!-- Row 3: Quick Actions -->
+        <!-- Row 3: Quick Actions (4 acciones oficiales OpenClash) -->
         <div class="card-row full-width">
           <div class="sub-card quick-actions-container">
             <div class="card-title">Quick Action</div>
             <div class="quick-actions-buttons">
               <button type="button" class="dashboard-btn" onclick="closeAllConnections()">Close Connect</button>
-              <button type="button" class="dashboard-btn" onclick="applyReyreTemplate('reyre-k')">REYRE-K</button>
-              <button type="button" class="dashboard-btn" onclick="applyReyreTemplate('reyre-s')">REYRE-S</button>
-              <button type="button" class="dashboard-btn" onclick="clearNetworkQuick()">Limpiar Net</button>
+              <button type="button" class="dashboard-btn" onclick="doRouterAction('restart')">Reload Firewall</button>
+              <button type="button" class="dashboard-btn" onclick="flushDnsCache()">Flush DNS</button>
+              <button type="button" class="dashboard-btn" onclick="updateGeoNow()">Check Update</button>
             </div>
           </div>
         </div>
@@ -2185,6 +2704,443 @@ async function deleteTunnel(id, name) {
   await doAction(id, 'delete');
 }
 
+
+function switchPluginTab(tab) {
+  activePluginTab = tab;
+  ['op', 'traffic', 'dns', 'bw', 'dash', 'ipv6', 'geo', 'auto', 'dev'].forEach(k => {
+    const btn = document.getElementById('pstab-' + k);
+    const pane = document.getElementById('ps-pane-' + k);
+    if (btn) btn.classList.toggle('active', k === tab);
+    if (pane) pane.style.display = k === tab ? (k === 'dev' ? 'block' : 'grid') : 'none';
+  });
+}
+
+function switchOwTab(tab) {
+  ['gen', 'dns', 'meta', 'rules'].forEach(k => {
+    const btn = document.getElementById('owtab-' + k);
+    const pane = document.getElementById('ow-pane-' + k);
+    if (btn) btn.classList.toggle('active', k === tab);
+    if (pane) pane.style.display = k === tab ? (k === 'rules' ? 'block' : 'grid') : 'none';
+  });
+}
+
+function getDashboardPanelUrl(panel) {
+  const r = routerCache || {};
+  const host = (r.db_forward_domain && r.db_forward_port) ? r.db_forward_domain : ((r.listen_host && r.listen_host !== '0.0.0.0') ? r.listen_host : (window.location.hostname || '127.0.0.1'));
+  const port = (r.db_forward_domain && r.db_forward_port) ? r.db_forward_port : (r.cn_port || 9090);
+  const sec = r.dashboard_secret ? ('&secret=' + encodeURIComponent(r.dashboard_secret)) : '';
+  if (panel === 'dashboard') panel = (r.default_dashboard && r.default_dashboard !== 'dashboard') ? r.default_dashboard : 'yacd';
+  if (panel === 'yacd') return `ui/yacd/?hostname=${encodeURIComponent(host)}&port=${port}${sec}`;
+  if (panel === 'metacubexd') return `ui/metacubexd/#/setup?hostname=${encodeURIComponent(host)}&port=${port}${sec}`;
+  return `ui/zashboard/#/setup?hostname=${encodeURIComponent(host)}&port=${port}${sec}`;
+}
+
+function openExternalDashboard(panel) {
+  window.open(getDashboardPanelUrl(panel), '_blank');
+}
+
+function copyControlPanelUrl() {
+  const def = (routerCache && routerCache.default_dashboard) || 'zashboard';
+  copyRaw(getDashboardPanelUrl(def), 'Dirección de Control Panel copiada');
+}
+
+function populatePluginSettings(r) {
+  const badge = document.getElementById('ps-active-profile-badge');
+  if (badge) badge.textContent = (r.active_profile || 'default') + '.yaml';
+  const setVal = (id, v) => { const el = document.getElementById(id); if (el && document.activeElement !== el) el.value = v ?? ''; };
+  const setChk = (id, v) => { const el = document.getElementById(id); if (el && document.activeElement !== el) el.checked = !!v; };
+
+  setVal('ps-proxy-mode', r.proxy_mode || 'rule');
+  setVal('ps-log-level', r.log_level || 'warning');
+  setVal('ps-delay-start', r.delay_start ?? 0);
+  setVal('ps-log-size', r.log_size_kb ?? 1024);
+  setChk('ps-udp', r.udp_proxy !== false);
+  setChk('ps-sniffer', r.sniffer !== false);
+  setChk('ps-auto-sys', r.auto_system_proxy !== false);
+
+  setVal('ps-china-ip', r.china_ip_route || '0');
+  setVal('ps-listen-host', r.listen_host || '127.0.0.1');
+  setChk('ps-disable-quic', !!r.disable_quic);
+  setChk('ps-bypass-lan', r.bypass_lan !== false);
+  setChk('ps-router-self', r.router_self_proxy !== false);
+  setChk('ps-skip-proxy', !!r.skip_proxy_address);
+  setChk('ps-common-only', !!r.common_ports_only);
+  setVal('ps-common-ports', r.common_ports || '21,22,23,53,80,123,143,443,465,587,853,993,995,8080,8443');
+
+  setVal('ps-dns-server', r.dns_server || '1.1.1.1');
+  setVal('ps-fakeip-range', r.fakeip_range || '198.18.0.1/16');
+  setChk('ps-respect', r.respect_rules !== false);
+  setVal('ps-custom-dns-bypass', r.custom_dns_bypass || '');
+
+  setVal('ps-wan-ac-mode', r.wan_ac_mode || '0');
+  setVal('ps-wan-black-ports', r.wan_ac_black_ports || '');
+  setVal('ps-wan-black-ips', r.wan_ac_black_ips || '');
+
+  setVal('ps-default-dash', r.default_dashboard || 'zashboard');
+  setVal('ps-cn-port', r.cn_port || 9090);
+  setVal('ps-api-port', r.api_port || 10085);
+  setVal('ps-secret', r.dashboard_secret || '');
+  setVal('ps-db-domain', r.db_forward_domain || '');
+  setVal('ps-db-port', r.db_forward_port ?? 0);
+  setChk('ps-db-ssl', !!r.db_forward_ssl);
+
+  setChk('ps-ipv6', !!r.ipv6_enable);
+  setChk('ps-ipv6-dns', !!r.ipv6_dns);
+
+  setVal('ps-geoip-url', r.geoip_custom_url || 'https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat');
+  setVal('ps-geosite-url', r.geosite_custom_url || 'https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat');
+
+  setChk('ps-auto-restart', !!r.auto_restart);
+  setVal('ps-restart-week', r.auto_restart_week || '*');
+  setVal('ps-restart-hour', r.auto_restart_hour ?? 4);
+
+  // Overwrite Settings fields
+  setVal('ow-socks-port', r.socks_port || 1070);
+  setVal('ow-http-port', r.http_port ?? 7890);
+  setVal('ow-auth-user', r.proxy_auth_user || '');
+  setVal('ow-auth-pass', r.proxy_auth_pass || '');
+  setVal('ow-tolerance', r.urltest_tolerance ?? 0);
+  setVal('ow-interval', r.urltest_interval ?? 30);
+  setVal('ow-test-url', r.urltest_url || 'https://www.gstatic.com/generate_204');
+  setVal('ow-fakeip-mode', r.fakeip_filter_mode || 'blacklist');
+  setVal('ow-custom-hosts', r.custom_hosts || '');
+  setVal('ow-global-ua', r.global_ua || '0');
+  setVal('ow-geo-loader', r.geodata_loader || 'standard');
+  setChk('ow-tcp-concurrent', !!r.enable_tcp_concurrent);
+  setChk('ow-unified-delay', !!r.enable_unified_delay);
+  setVal('ps-overwrite-rules', r.overwrite_rules || '');
+
+  setChk('sub-auto-upd', !!r.auto_sub_update);
+  setVal('sub-interval', r.auto_sub_interval ?? 60);
+
+  const subs = r.subscriptions || [];
+  const subsList = document.getElementById('ps-subs-list');
+  if (subsList) {
+    subsList.innerHTML = subs.length
+      ? subs.map(s => `
+          <div class="oc-row-item">
+            <div style="min-width:0; flex:1;">
+              <div style="font-size:13px; font-weight:700;">${esc(s.name)}</div>
+              <div class="mono" style="font-size:11px; color:var(--text-secondary); word-break:break-all;">${esc(s.url)}</div>
+              ${s.updated_at ? `<div style="font-size:10px; color:var(--text-secondary);">Actualizado: ${esc(s.updated_at.replace('T',' ').slice(0,19))}</div>` : ''}
+            </div>
+            <div style="display:flex; gap:6px;">
+              <button type="button" class="btn btn-sm btn-primary" onclick="updateSubscription('${esc(s.id)}')">↻ Actualizar</button>
+              <button type="button" class="btn btn-sm btn-toggle-stop" onclick="deleteSubscription('${esc(s.id)}')">Eliminar</button>
+            </div>
+          </div>
+        `).join('')
+      : `<div class="oc-empty">Sin suscripciones guardadas. Agrega una URL Clash YAML arriba.</div>`;
+  }
+
+  // Config Manage table
+  const cmBody = document.getElementById('cm-profiles-tbody');
+  if (cmBody) {
+    const profs = r.profiles || [];
+    cmBody.innerHTML = profs.map(pr => `
+      <tr>
+        <td class="mono">${esc(pr.name)}.yaml</td>
+        <td>${pr.active ? `<span class="target-pill">Activo</span>` : `<span class="target-pill direct">Guardado</span>`}</td>
+        <td>${pr.rules_count ?? 0} reglas · ${pr.groups_count ?? 0} grupos</td>
+        <td class="mono">${esc((pr.updated_at || '').replace('T', ' ').slice(0, 19) || '--')}</td>
+        <td style="white-space:nowrap;">
+          ${pr.active ? '' : `<button type="button" class="btn btn-sm btn-primary" onclick="switchProfileByName('${esc(pr.name)}')">Switch</button> `}
+          <button type="button" class="btn btn-sm" onclick="openYamlEditorModal('full')">Editar</button>
+          <button type="button" class="btn btn-sm" onclick="window.open('?api=router_yaml_export&scope=full&download=1','_blank')">⬇ YAML</button>
+          ${pr.active ? '' : `<button type="button" class="btn btn-sm btn-toggle-stop" onclick="deleteProfileByName('${esc(pr.name)}')">Eliminar</button>`}
+        </td>
+      </tr>
+    `).join('');
+  }
+
+  if (geoStatusCache) {
+    const gi = geoStatusCache.geoip || {};
+    const gs = geoStatusCache.geosite || {};
+    const giEl = document.getElementById('ps-geoip-info');
+    const gsEl = document.getElementById('ps-geosite-info');
+    if (giEl) giEl.textContent = gi.exists ? `${gi.size_kb} KB · ${(gi.updated_at || '').slice(0,10)}` : 'No encontrado';
+    if (gsEl) gsEl.textContent = gs.exists ? `${gs.size_kb} KB · ${(gs.updated_at || '').slice(0,10)}` : 'No encontrado';
+  }
+
+  const logSel = document.getElementById('ps-log-target');
+  if (logSel && document.activeElement !== logSel) {
+    const prev = logSel.value || '__router__';
+    logSel.innerHTML = `<option value="__router__">OpenClash Router (Principal)</option>` +
+      tunnelsCache.map(t => `<option value="${esc(t.id)}">${esc(t.name)} (:${t.listen_port})</option>`).join('');
+    logSel.value = prev;
+  }
+}
+
+async function deleteProfileByName(name) {
+  if (!confirm(`¿Eliminar el perfil "${name}.yaml"?`)) return;
+  try {
+    await api('router_profile_delete', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({name})
+    });
+    toast(`Perfil "${name}" eliminado`);
+    await refreshList();
+    if (routerCache) populatePluginSettings(routerCache);
+  } catch (e) {
+    toast('Error: ' + e.message);
+  }
+}
+
+async function restoreBackupFile(ev) {
+  const file = ev.target.files && ev.target.files[0];
+  if (!file) return;
+  try {
+    const json = JSON.parse(await file.text());
+    await api('router_backup_restore', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(json)
+    });
+    toast('Backup restaurado correctamente');
+    await refreshList();
+    if (routerCache) populatePluginSettings(routerCache);
+  } catch (e) {
+    toast('Error restaurando backup: ' + e.message);
+  } finally {
+    ev.target.value = '';
+  }
+}
+
+async function loadDebugSnapshot() {
+  const box = document.getElementById('ps-debug-box');
+  if (box) box.textContent = 'Generando reporte de diagnóstico...';
+  try {
+    const res = await api('router_debug_snapshot');
+    if (box) box.textContent = res.snapshot || '';
+  } catch (e) {
+    if (box) box.textContent = 'Error: ' + e.message;
+  }
+}
+
+async function savePluginSettingsQuick() {
+  await saveRouterPatch({
+    auto_sub_update: document.getElementById('sub-auto-upd').checked,
+    auto_sub_interval: parseInt(document.getElementById('sub-interval').value, 10) || 60,
+  }, () => 'Preferencia de actualización automática guardada');
+}
+
+async function saveOverwriteSettings() {
+  try {
+    const res = await saveRouterPatch({
+      socks_port: parseInt(document.getElementById('ow-socks-port').value, 10) || 1070,
+      http_port: parseInt(document.getElementById('ow-http-port').value, 10) || 0,
+      proxy_auth_user: document.getElementById('ow-auth-user').value,
+      proxy_auth_pass: document.getElementById('ow-auth-pass').value,
+      urltest_tolerance: parseInt(document.getElementById('ow-tolerance').value, 10) || 0,
+      urltest_interval: parseInt(document.getElementById('ow-interval').value, 10) || 30,
+      urltest_url: document.getElementById('ow-test-url').value,
+      fakeip_filter_mode: document.getElementById('ow-fakeip-mode').value,
+      custom_hosts: document.getElementById('ow-custom-hosts').value,
+      global_ua: document.getElementById('ow-global-ua').value,
+      geodata_loader: document.getElementById('ow-geo-loader').value,
+      enable_tcp_concurrent: document.getElementById('ow-tcp-concurrent').checked,
+      enable_unified_delay: document.getElementById('ow-unified-delay').checked,
+      overwrite_rules: document.getElementById('ps-overwrite-rules').value,
+    }, r => r.reloaded ? 'Overwrite Settings aplicados y Core recargado' : 'Overwrite Settings guardados');
+    if (res && res.router) populatePluginSettings(res.router);
+  } catch (e) {
+    toast('Error: ' + e.message);
+  }
+}
+
+async function savePluginSettings() {
+  const btn = document.getElementById('ps-save-btn');
+  if (btn) btn.disabled = true;
+  try {
+    const payload = {
+      proxy_mode: document.getElementById('ps-proxy-mode').value,
+      log_level: document.getElementById('ps-log-level').value,
+      delay_start: parseInt(document.getElementById('ps-delay-start').value, 10) || 0,
+      log_size_kb: parseInt(document.getElementById('ps-log-size').value, 10) || 1024,
+      udp_proxy: document.getElementById('ps-udp').checked,
+      sniffer: document.getElementById('ps-sniffer').checked,
+      auto_system_proxy: document.getElementById('ps-auto-sys').checked,
+      china_ip_route: document.getElementById('ps-china-ip').value,
+      listen_host: document.getElementById('ps-listen-host').value,
+      disable_quic: document.getElementById('ps-disable-quic').checked,
+      bypass_lan: document.getElementById('ps-bypass-lan').checked,
+      router_self_proxy: document.getElementById('ps-router-self').checked,
+      skip_proxy_address: document.getElementById('ps-skip-proxy').checked,
+      common_ports_only: document.getElementById('ps-common-only').checked,
+      common_ports: document.getElementById('ps-common-ports').value,
+      dns_server: document.getElementById('ps-dns-server').value,
+      fakeip_range: document.getElementById('ps-fakeip-range').value,
+      respect_rules: document.getElementById('ps-respect').checked,
+      custom_dns_bypass: document.getElementById('ps-custom-dns-bypass').value,
+      wan_ac_mode: document.getElementById('ps-wan-ac-mode').value,
+      wan_ac_black_ports: document.getElementById('ps-wan-black-ports').value,
+      wan_ac_black_ips: document.getElementById('ps-wan-black-ips').value,
+      default_dashboard: document.getElementById('ps-default-dash').value,
+      cn_port: parseInt(document.getElementById('ps-cn-port').value, 10) || 9090,
+      api_port: parseInt(document.getElementById('ps-api-port').value, 10) || 10085,
+      dashboard_secret: document.getElementById('ps-secret').value,
+      db_forward_domain: document.getElementById('ps-db-domain').value,
+      db_forward_port: parseInt(document.getElementById('ps-db-port').value, 10) || 0,
+      db_forward_ssl: document.getElementById('ps-db-ssl').checked,
+      ipv6_enable: document.getElementById('ps-ipv6').checked,
+      ipv6_dns: document.getElementById('ps-ipv6-dns').checked,
+      geoip_custom_url: document.getElementById('ps-geoip-url').value,
+      geosite_custom_url: document.getElementById('ps-geosite-url').value,
+      auto_restart: document.getElementById('ps-auto-restart').checked,
+      auto_restart_week: document.getElementById('ps-restart-week').value,
+      auto_restart_hour: parseInt(document.getElementById('ps-restart-hour').value, 10) || 4,
+    };
+    const res = await saveRouterPatch(
+      payload,
+      r => r.reloaded ? 'Plugin Settings guardados y Core recargado' : 'Plugin Settings guardados'
+    );
+    if (res && res.router) populatePluginSettings(res.router);
+  } catch (e) {
+    toast('Error: ' + e.message);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function flushDnsCache() {
+  try {
+    toast('Limpiando caché DNS...');
+    await api('router_flush_dns', {method: 'POST'});
+    toast('Caché DNS limpiada');
+  } catch (e) {
+    toast('Error: ' + e.message);
+  }
+}
+
+async function checkWebsites() {
+  const btn = document.getElementById('oc-webchk-btn');
+  const box = document.getElementById('oc-webchk-box');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api('router_website_check');
+    const r = (res.data && res.data.results) || {};
+    const labels = {google: 'Google', youtube: 'YouTube', github: 'GitHub', cloudflare: 'Cloudflare'};
+    box.innerHTML = Object.entries(labels).map(([k, name]) => {
+      const it = r[k] || {};
+      const cls = it.ok ? 'sk-text-success' : 'sk-text-error';
+      const txt = it.ok ? `${it.latency_ms} ms` : 'Error';
+      return `<div class="myip-check-item" style="min-height:66px; padding:8px;"><div class="ip-state_title">${name}</div><div class="myip-status-result" style="min-height:auto;"><span class="${cls}">${txt}</span></div></div>`;
+    }).join('');
+  } catch (e) {
+    toast('Error Website Check: ' + e.message);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function saveSubscription() {
+  try {
+    const name = document.getElementById('sub-name').value.trim();
+    const url = document.getElementById('sub-url').value.trim();
+    await api('router_sub_save', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({name, url})
+    });
+    document.getElementById('sub-name').value = '';
+    document.getElementById('sub-url').value = '';
+    toast('Suscripción guardada');
+    await refreshList();
+    if (routerCache) populatePluginSettings(routerCache);
+  } catch (e) {
+    toast('Error: ' + e.message);
+  }
+}
+
+async function updateSubscription(id) {
+  try {
+    toast('Descargando e importando suscripción YAML...');
+    const res = await api('router_sub_update', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({id})
+    });
+    toast(`Suscripción aplicada (${res.servers_saved} servers · ${res.rules_saved} reglas)`);
+    await refreshList();
+    if (routerCache) populatePluginSettings(routerCache);
+  } catch (e) {
+    toast('Error: ' + e.message);
+  }
+}
+
+async function deleteSubscription(id) {
+  if (!confirm('¿Eliminar esta suscripción?')) return;
+  try {
+    await api('router_sub_delete', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({id})
+    });
+    toast('Suscripción eliminada');
+    await refreshList();
+    if (routerCache) populatePluginSettings(routerCache);
+  } catch (e) {
+    toast('Error: ' + e.message);
+  }
+}
+
+async function uploadLocalYamlFile(ev) {
+  const file = ev.target.files && ev.target.files[0];
+  if (!file) return;
+  try {
+    const yaml = await file.text();
+    const profName = file.name.replace(/\.(ya?ml|txt)$/i, '').toLowerCase().replace(/[^a-z0-9._-]/g, '-');
+    await api('router_profile_save', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({name: profName})
+    });
+    const res = await api('router_yaml_save', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({scope: 'full', yaml})
+    });
+    toast(`YAML "${file.name}" importado (${res.servers_saved} servers · ${res.rules_saved} reglas)`);
+    await refreshList();
+    if (routerCache) populatePluginSettings(routerCache);
+  } catch (e) {
+    toast('Error importando YAML: ' + e.message);
+  } finally {
+    ev.target.value = '';
+  }
+}
+
+async function updateGeoNow() {
+  const btn = document.getElementById('ps-geo-btn');
+  if (btn) btn.disabled = true;
+  toast('Descargando GeoIP.dat y GeoSite.dat desde GitHub...');
+  try {
+    const res = await api('router_geo_update', {method: 'POST'});
+    geoStatusCache = res.geo_status || null;
+    if (routerCache) populatePluginSettings(routerCache);
+    toast('Bases GeoIP & GeoSite actualizadas correctamente');
+  } catch (e) {
+    toast('Error actualizando GEO: ' + e.message);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function loadInlineLogs() {
+  const sel = document.getElementById('ps-log-target');
+  const box = document.getElementById('ps-logs-box');
+  if (!box) return;
+  const id = (sel && sel.value) || '__router__';
+  try {
+    const data = await api('logs&id=' + encodeURIComponent(id));
+    box.textContent = (data.lines && data.lines.length) ? data.lines.join('\n') : '(sin registros todavía)';
+    box.scrollTop = box.scrollHeight;
+  } catch (e) {
+    box.textContent = 'Error: ' + e.message;
+  }
+}
+
 function openModal(id) { document.getElementById(id).classList.add('open'); }
 function closeModal(id) { document.getElementById(id).classList.remove('open'); }
 
@@ -2209,11 +3165,82 @@ function setTunnelType(type, isEdit = false) {
 function onUriInput() {
   const uri = document.getElementById('f-uri').value.trim();
   const nameInput = document.getElementById('f-name');
+  const hint = document.getElementById('uri-hint');
+  if (uri.startsWith('{') || uri.startsWith('[')) {
+    try {
+      const obj = JSON.parse(uri);
+      if (hint) {
+        hint.textContent = '(JSON válido)';
+        hint.style.color = 'var(--green)';
+      }
+      if (!nameInput.value && obj && typeof obj === 'object') {
+        const ob = Array.isArray(obj.outbounds) ? obj.outbounds[0] : (Array.isArray(obj) ? obj[0] : obj);
+        const addr = ob?.settings?.vnext?.[0]?.address || ob?.settings?.servers?.[0]?.address || ob?.address || ob?.server || '';
+        const candidate = obj.remarks || obj.ps || obj.name || ob?.tag || addr;
+        if (candidate) nameInput.value = String(candidate);
+      }
+    } catch (_) {
+      if (hint) {
+        hint.textContent = '(JSON incompleto o inválido)';
+        hint.style.color = 'var(--amber)';
+      }
+    }
+    return;
+  }
+  if (hint) {
+    hint.textContent = '*';
+    hint.style.color = 'var(--muted)';
+  }
   if (!nameInput.value && uri.includes('#')) {
     try {
       nameInput.value = decodeURIComponent(uri.split('#').pop());
     } catch (_) {}
   }
+}
+
+function formatXrayJsonField() {
+  const el = document.getElementById('f-uri');
+  const val = el.value.trim();
+  if (!val) return;
+  try {
+    el.value = JSON.stringify(JSON.parse(val), null, 2);
+    onUriInput();
+  } catch (e) {
+    toast('JSON inválido: ' + e.message);
+  }
+}
+
+function insertXrayJsonExample() {
+  const el = document.getElementById('f-uri');
+  if (el.value.trim() && !confirm('¿Reemplazar el contenido actual con una plantilla VLESS JSON de ejemplo?')) return;
+  el.value = JSON.stringify({
+    remarks: "Mi-VLESS-JSON",
+    outbounds: [{
+      protocol: "vless",
+      settings: {
+        vnext: [{
+          address: "example.com",
+          port: 443,
+          users: [{
+            id: "00000000-0000-0000-0000-000000000000",
+            encryption: "none",
+            flow: "xtls-rprx-vision"
+          }]
+        }]
+      },
+      streamSettings: {
+        network: "tcp",
+        security: "tls",
+        tlsSettings: {
+          serverName: "example.com",
+          fingerprint: "firefox",
+          alpn: ["h2", "http/1.1"],
+          allowInsecure: true
+        }
+      }
+    }]
+  }, null, 2);
+  onUriInput();
 }
 
 function setSshPassVis(visible) {
@@ -2571,7 +3598,7 @@ async function closeAllConnections() {
     toast('Cerrando conexiones activas y reiniciando sesiones...');
     await api('router_close_connections', {method: 'POST'});
     networkCache = {events: [], total: 0, by_server: [], by_rule: {}};
-    document.getElementById('tab-net-count').textContent = '0';
+    if (document.getElementById('tab-net-count')) document.getElementById('tab-net-count').textContent = '0';
     await refreshList();
     toast('Conexiones cerradas');
   } catch (e) {
@@ -2658,6 +3685,65 @@ function cycleProfile(delta) {
   if (next) switchProfileByName(next.name);
 }
 
+async function openYamlEditorModal(scope = 'full') {
+  yamlEditorScope = ['full', 'servers', 'rules'].includes(scope) ? scope : 'full';
+  document.getElementById('yaml-tab-full').classList.toggle('active', yamlEditorScope === 'full');
+  document.getElementById('yaml-tab-servers').classList.toggle('active', yamlEditorScope === 'servers');
+  document.getElementById('yaml-tab-rules').classList.toggle('active', yamlEditorScope === 'rules');
+  const titles = {
+    full: 'Editor YAML OpenClash (Todo: Servers, Grupos y Reglas)',
+    servers: 'Editor YAML — Servidores (proxies:)',
+    rules: 'Editor YAML — Proxy Groups y Reglas',
+  };
+  document.getElementById('yaml-editor-title').textContent = titles[yamlEditorScope];
+  const errEl = document.getElementById('yaml-editor-err');
+  errEl.style.display = 'none';
+  const box = document.getElementById('yaml-editor-box');
+  box.value = '# Cargando YAML...';
+  openModal('yaml-editor-modal');
+  try {
+    const res = await api('router_yaml_export&scope=' + encodeURIComponent(yamlEditorScope));
+    box.value = res.yaml || '';
+  } catch (e) {
+    box.value = '';
+    errEl.textContent = e.message;
+    errEl.style.display = 'block';
+  }
+}
+
+async function saveYamlEditor() {
+  const btn = document.getElementById('save-yaml-btn');
+  const errEl = document.getElementById('yaml-editor-err');
+  errEl.style.display = 'none';
+  btn.disabled = true;
+  try {
+    const res = await api('router_yaml_save', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        scope: yamlEditorScope,
+        yaml: document.getElementById('yaml-editor-box').value,
+      })
+    });
+    closeModal('yaml-editor-modal');
+    toast(`YAML guardado (${res.servers_saved} servers · ${res.rules_saved} reglas)` + (res.reloaded ? ' y Gateway recargado' : ''));
+    await refreshList();
+  } catch (e) {
+    errEl.textContent = e.message;
+    errEl.style.display = 'block';
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function copyYamlEditor() {
+  copyRaw(document.getElementById('yaml-editor-box').value, 'YAML copiado al portapapeles');
+}
+
+function downloadYamlEditor() {
+  window.open('?api=router_yaml_export&scope=' + encodeURIComponent(yamlEditorScope) + '&download=1', '_blank');
+}
+
 async function openRawConfigModal() {
   openModal('raw-config-modal');
   document.getElementById('raw-config-box').textContent = 'Cargando...';
@@ -2699,7 +3785,7 @@ async function clearNetworkQuick() {
   try {
     await api('router_network_clear', {method: 'POST'});
     networkCache = {events: [], total: 0, by_server: [], by_rule: {}};
-    document.getElementById('tab-net-count').textContent = '0';
+    if (document.getElementById('tab-net-count')) document.getElementById('tab-net-count').textContent = '0';
     toast('Historial Network limpiado');
     await refreshList();
   } catch (e) {
@@ -2952,7 +4038,7 @@ async function refreshNetwork() {
   try {
     const data = await api('router_network&limit=150');
     networkCache = data;
-    document.getElementById('tab-net-count').textContent = data.total || 0;
+    if (document.getElementById('tab-net-count')) document.getElementById('tab-net-count').textContent = data.total || 0;
     renderNetwork();
   } catch (e) {
     toast('Error: ' + e.message);
@@ -3139,8 +4225,7 @@ function updateNetPauseUi() {
 async function toggleNetworkPause() {
   if (!networkPaused) {
     networkPaused = true;
-    updateNetPauseUi();
-    toast('Monitoreo Network pausado');
+        toast('Monitoreo Network pausado');
     return;
   }
   const btn = document.getElementById('net-pause-btn');
@@ -3148,10 +4233,9 @@ async function toggleNetworkPause() {
   try {
     await api('router_network_clear', {method: 'POST'});
     networkCache = {events: [], total: 0, by_server: [], by_rule: {}};
-    document.getElementById('tab-net-count').textContent = '0';
+    if (document.getElementById('tab-net-count')) document.getElementById('tab-net-count').textContent = '0';
     networkPaused = false;
-    updateNetPauseUi();
-    renderNetwork();
+        renderNetwork();
     await refreshNetwork();
     toast('Monitoreo Network iniciado en limpio');
   } catch (e) {
@@ -3166,7 +4250,7 @@ async function clearNetworkLogs() {
   try {
     await api('router_network_clear', {method: 'POST'});
     networkCache = {events: [], total: 0, by_server: [], by_rule: {}};
-    document.getElementById('tab-net-count').textContent = '0';
+    if (document.getElementById('tab-net-count')) document.getElementById('tab-net-count').textContent = '0';
     renderNetwork();
     toast('Historial Network limpiado');
     if (!networkPaused) {
@@ -3177,7 +4261,6 @@ async function clearNetworkLogs() {
   }
 }
 
-updateNetPauseUi();
 switchView(currentView);
 refreshList();
 setInterval(refreshList, 3000);

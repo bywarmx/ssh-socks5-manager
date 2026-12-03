@@ -67,13 +67,21 @@ try {
                         $parsedPin['security'] === 'tls' &&
                         !empty($parsedPin['insecure']) &&
                         $parsedPin['pcs'] === '' &&
-                        $parsedPin['vcn'] === '' &&
-                        !empty($rawCfg['outbounds'][0]['streamSettings']['tlsSettings']['pinnedPeerCertSha256'])
+                        $parsedPin['vcn'] === ''
                     ) {
-                        $pinnedSha = (string) $rawCfg['outbounds'][0]['streamSettings']['tlsSettings']['pinnedPeerCertSha256'];
-                        $pinHost   = (string) $parsedPin['host'];
-                        $pinPort   = (int) $parsedPin['port'];
-                        $pinSni    = $parsedPin['sni'] !== '' ? (string) $parsedPin['sni'] : $pinHost;
+                        foreach ($rawCfg['outbounds'] ?? [] as $ob) {
+                            $proto = strtolower((string) ($ob['protocol'] ?? ''));
+                            if (in_array($proto, ['freedom', 'blackhole', 'dns', 'loopback'], true)) {
+                                continue;
+                            }
+                            if (!empty($ob['streamSettings']['tlsSettings']['pinnedPeerCertSha256'])) {
+                                $pinnedSha = (string) $ob['streamSettings']['tlsSettings']['pinnedPeerCertSha256'];
+                                $pinHost   = (string) $parsedPin['host'];
+                                $pinPort   = (int) $parsedPin['port'];
+                                $pinSni    = $parsedPin['sni'] !== '' ? (string) $parsedPin['sni'] : $pinHost;
+                            }
+                            break;
+                        }
                     }
                 }
             } catch (Throwable $e) {

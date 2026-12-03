@@ -263,15 +263,22 @@ function appendTunnelLog(string $id, string $message): void
     $file = logFile($id);
     $line = '[' . date('Y-m-d H:i:s') . '] ' . trim($message);
 
+    $fp = @fopen($file, 'c+');
+    if ($fp === false) {
+        return;
+    }
+    if (!flock($fp, LOCK_EX)) {
+        fclose($fp);
+        return;
+    }
+
     $existing = [];
-    if (file_exists($file)) {
-        $raw = @file_get_contents($file);
-        if ($raw !== false) {
-            $pos = strpos($raw, "\n");
-            $body = $pos !== false ? substr($raw, $pos + 1) : '';
-            if ($body !== '') {
-                $existing = explode("\n", rtrim($body, "\n"));
-            }
+    $raw = stream_get_contents($fp);
+    if ($raw !== false && $raw !== '') {
+        $pos = strpos($raw, "\n");
+        $body = $pos !== false ? substr($raw, $pos + 1) : '';
+        if ($body !== '') {
+            $existing = explode("\n", rtrim($body, "\n"));
         }
     }
 
@@ -294,7 +301,12 @@ function appendTunnelLog(string $id, string $message): void
         $existing = array_slice($existing, -200);
     }
 
-    file_put_contents($file, SOCKS_PHP_GUARD . implode("\n", $existing) . "\n", LOCK_EX);
+    ftruncate($fp, 0);
+    rewind($fp);
+    fwrite($fp, SOCKS_PHP_GUARD . implode("\n", $existing) . "\n");
+    fflush($fp);
+    flock($fp, LOCK_UN);
+    fclose($fp);
     @chmod($file, 0660);
 }
 
@@ -374,11 +386,200 @@ function fetchPeerCertSha256(string $host, int $port, string $sni): ?string
     return is_string($fp256) ? strtolower($fp256) : null;
 }
 
+function extractXrayOutboundEndpoint(array $ob): array
+{
+    if (!empty($ob['settings']['vnext'][0]) && is_array($ob['settings']['vnext'][0])) {
+        $v = $ob['settings']['vnext'][0];
+        return [(string) ($v['address'] ?? ''), (int) ($v['port'] ?? 443)];
+    }
+    if (!empty($ob['settings']['servers'][0]) && is_array($ob['settings']['servers'][0])) {
+        $s = $ob['settings']['servers'][0];
+        return [(string) ($s['address'] ?? ''), (int) ($s['port'] ?? 443)];
+    }
+    return [(string) ($ob['address'] ?? $ob['server'] ?? ''), (int) ($ob['port'] ?? 443)];
+}
+
+function normalizeFlatXrayOutbound(array $j): array
+{
+    $proto = strtolower(trim((string) ($j['protocol'] ?? $j['proto'] ?? 'vless')));
+    $host  = trim((string) ($j['address'] ?? $j['server'] ?? $j['add'] ?? ''));
+    $port  = (int) ($j['port'] ?? 443);
+    $id    = trim((string) ($j['id'] ?? $j['uuid'] ?? $j['password'] ?? $j['secret'] ?? ''));
+    if ($host === '' || $id === '') {
+        throw new InvalidArgumentException('JSON Xray incompleto (falta address/server o id/password)');
+    }
+    $enc  = trim((string) ($j['encryption'] ?? ($proto === 'vmess' ? 'auto' : 'none')));
+    $flow = trim((string) ($j['flow'] ?? ''));
+    $net  = strtolower(trim((string) ($j['network'] ?? $j['type'] ?? 'tcp'))) ?: 'tcp';
+    $sec  = strtolower(trim((string) ($j['security'] ?? ($proto === 'trojan' ? 'tls' : 'none')))) ?: 'none';
+    $sni  = trim((string) ($j['sni'] ?? $j['serverName'] ?? ''));
+    $fp   = trim((string) ($j['fp'] ?? $j['fingerprint'] ?? ''));
+    $path = (string) ($j['path'] ?? '/');
+    $wsh  = trim((string) ($j['host'] ?? $j['ws_host'] ?? ''));
+    $alpn = $j['alpn'] ?? '';
+    $insec = !empty($j['allowInsecure']) || !empty($j['insecure']);
+
+    $ob = ['protocol' => $proto];
+    if ($proto === 'vless') {
+        $u = ['id' => $id, 'encryption' => $enc ?: 'none'];
+        if ($flow !== '') {
+            $u['flow'] = $flow;
+        }
+        $ob['settings'] = ['vnext' => [['address' => $host, 'port' => $port, 'users' => [$u]]]];
+    } elseif ($proto === 'trojan') {
+        $ob['settings'] = ['servers' => [['address' => $host, 'port' => $port, 'password' => $id]]];
+    } else {
+        $ob['settings'] = ['vnext' => [['address' => $host, 'port' => $port, 'users' => [['id' => $id, 'security' => $enc ?: 'auto']]]]];
+    }
+    $stream = ['network' => $net, 'security' => $sec];
+    if ($net === 'ws') {
+        $ws = ['path' => $path ?: '/'];
+        if ($wsh !== '') $ws['headers'] = ['Host' => $wsh];
+        $stream['wsSettings'] = $ws;
+    } elseif ($net === 'grpc') {
+        $stream['grpcSettings'] = ['serviceName' => (string) ($j['serviceName'] ?? ltrim($path, '/'))];
+    } elseif ($net === 'httpupgrade') {
+        $hu = ['path' => $path ?: '/'];
+        if ($wsh !== '') $hu['host'] = $wsh;
+        $stream['httpupgradeSettings'] = $hu;
+    } elseif (in_array($net, ['xhttp', 'splithttp'], true)) {
+        $xh = ['path' => $path ?: '/'];
+        if ($wsh !== '') $xh['host'] = $wsh;
+        $stream['xhttpSettings'] = $xh;
+    }
+    if ($sec === 'tls') {
+        $tls = ['serverName' => $sni !== '' ? $sni : $host];
+        if (is_array($alpn) && $alpn) {
+            $tls['alpn'] = array_values($alpn);
+        } elseif (is_string($alpn) && trim($alpn) !== '') {
+            $tls['alpn'] = array_values(array_filter(array_map('trim', explode(',', $alpn))));
+        }
+        if ($fp !== '') $tls['fingerprint'] = $fp;
+        if (!empty($j['pinnedPeerCertSha256']) || !empty($j['pcs'])) {
+            $tls['pinnedPeerCertSha256'] = trim((string) ($j['pinnedPeerCertSha256'] ?? $j['pcs']));
+        } elseif (!empty($j['verifyPeerCertByName']) || !empty($j['vcn'])) {
+            $tls['verifyPeerCertByName'] = trim((string) ($j['verifyPeerCertByName'] ?? $j['vcn']));
+        } elseif ($insec) {
+            $tls['allowInsecure'] = true;
+        }
+        $stream['tlsSettings'] = $tls;
+    } elseif ($sec === 'reality') {
+        $stream['realitySettings'] = [
+            'serverName'  => $sni !== '' ? $sni : $host,
+            'fingerprint' => $fp !== '' ? $fp : 'chrome',
+            'publicKey'   => trim((string) ($j['publicKey'] ?? $j['pbk'] ?? '')),
+            'shortId'     => trim((string) ($j['shortId'] ?? $j['sid'] ?? '')),
+            'spiderX'     => (string) ($j['spiderX'] ?? $j['spx'] ?? ''),
+        ];
+    }
+    $ob['streamSettings'] = $stream;
+    return $ob;
+}
+
+function parseXrayJsonInput(string $raw): array
+{
+    $decoded = json_decode($raw, true);
+    if (!is_array($decoded)) {
+        throw new InvalidArgumentException('JSON Xray inválido: ' . json_last_error_msg());
+    }
+
+    $remarks = trim((string) ($decoded['remarks'] ?? $decoded['ps'] ?? $decoded['name'] ?? ''));
+    $baseCfg = null;
+    $outbounds = [];
+
+    if (isset($decoded['outbounds']) && is_array($decoded['outbounds'])) {
+        $baseCfg = $decoded;
+        $outbounds = $decoded['outbounds'];
+    } elseif (array_is_list($decoded)) {
+        $outbounds = $decoded;
+    } elseif (isset($decoded['protocol'])) {
+        if (isset($decoded['settings']) && is_array($decoded['settings'])) {
+            $outbounds = [$decoded];
+        } else {
+            $outbounds = [normalizeFlatXrayOutbound($decoded)];
+        }
+    } elseif (isset($decoded['address']) || isset($decoded['server']) || isset($decoded['add'])) {
+        $outbounds = [normalizeFlatXrayOutbound($decoded)];
+    } else {
+        throw new InvalidArgumentException('JSON sin bloque outbounds ni protocolo VLESS/Trojan/VMess válido');
+    }
+
+    $skipProtos = ['freedom', 'blackhole', 'dns', 'loopback'];
+    $proxyIdx = null;
+    $proxyOb  = null;
+    foreach ($outbounds as $idx => $ob) {
+        if (!is_array($ob)) continue;
+        $proto = strtolower((string) ($ob['protocol'] ?? ''));
+        if ($proto !== '' && !in_array($proto, $skipProtos, true)) {
+            $proxyIdx = $idx;
+            $proxyOb  = $ob;
+            break;
+        }
+    }
+    if ($proxyOb === null) {
+        throw new InvalidArgumentException('No se encontró un outbound proxy (vless/trojan/vmess/...) en el JSON');
+    }
+
+    $proto = strtolower((string) ($proxyOb['protocol'] ?? 'xray'));
+    [$host, $port] = extractXrayOutboundEndpoint($proxyOb);
+    if ($host === '') {
+        throw new InvalidArgumentException('El outbound JSON no contiene dirección de servidor (address)');
+    }
+    $stream = is_array($proxyOb['streamSettings'] ?? null) ? $proxyOb['streamSettings'] : [];
+    $net    = strtolower((string) ($stream['network'] ?? 'tcp')) ?: 'tcp';
+    $sec    = strtolower((string) ($stream['security'] ?? 'none')) ?: 'none';
+    $tls    = is_array($stream['tlsSettings'] ?? null) ? $stream['tlsSettings'] : [];
+    $real   = is_array($stream['realitySettings'] ?? null) ? $stream['realitySettings'] : [];
+    $sni    = trim((string) ($tls['serverName'] ?? $real['serverName'] ?? ''));
+    $pcs    = trim((string) ($tls['pinnedPeerCertSha256'] ?? ''));
+    $vcn    = trim((string) ($tls['verifyPeerCertByName'] ?? ''));
+    $insec  = !empty($tls['allowInsecure']);
+
+    if ($remarks === '') {
+        $remarks = trim((string) ($proxyOb['tag'] ?? ''));
+        if ($remarks === '' || in_array(strtolower($remarks), ['proxy', 'out', 'vless', 'vmess', 'trojan'], true)) {
+            $remarks = $host;
+        }
+    }
+
+    return [
+        'is_json'     => true,
+        'json_base'   => $baseCfg,
+        'outbounds'   => $outbounds,
+        'proxy_idx'   => $proxyIdx,
+        'proto'       => $proto,
+        'host'        => $host,
+        'port'        => $port,
+        'secret'      => '',
+        'encryption'  => '',
+        'flow'        => '',
+        'security'    => $sec,
+        'network'     => $net,
+        'sni'         => $sni,
+        'ws_host'     => '',
+        'path'        => '/',
+        'serviceName' => '',
+        'fp'          => '',
+        'alpn'        => '',
+        'insecure'    => $insec,
+        'pcs'         => $pcs,
+        'vcn'         => $vcn,
+        'pbk'         => '',
+        'sid'         => '',
+        'spx'         => '',
+        'name'        => $remarks,
+        'label'       => "{$host}:{$port} · {$net}" . ($sec !== 'none' ? " · {$sec}" : '') . ' · JSON',
+    ];
+}
+
 function parseXrayUri(string $uri): array
 {
     $uri = trim($uri);
     if ($uri === '') {
-        throw new InvalidArgumentException('La URI Xray es obligatoria');
+        throw new InvalidArgumentException('La URI o JSON Xray es obligatorio');
+    }
+    if (str_starts_with($uri, '{') || str_starts_with($uri, '[')) {
+        return parseXrayJsonInput($uri);
     }
 
     if (str_starts_with($uri, 'vmess://')) {
@@ -478,6 +679,53 @@ function parseXrayUri(string $uri): array
 function buildXrayConfig(array $tunnel): array
 {
     $p = parseXrayUri((string) ($tunnel['uri'] ?? ''));
+
+    if (!empty($p['is_json'])) {
+        $cfg = is_array($p['json_base'] ?? null) ? $p['json_base'] : [];
+        $outbounds = $p['outbounds'];
+        foreach ($outbounds as $idx => &$ob) {
+            if (!is_array($ob)) continue;
+            if (isset($ob['streamSettings']['tlsSettings']) && is_array($ob['streamSettings']['tlsSettings'])) {
+                $tls = &$ob['streamSettings']['tlsSettings'];
+                $allowInsec = !empty($tls['allowInsecure']);
+                unset($tls['allowInsecure']);
+                if (
+                    $allowInsec &&
+                    empty($tls['pinnedPeerCertSha256']) &&
+                    empty($tls['verifyPeerCertByName'])
+                ) {
+                    [$oHost, $oPort] = extractXrayOutboundEndpoint($ob);
+                    $oSni = trim((string) ($tls['serverName'] ?? '')) ?: $oHost;
+                    if ($oHost !== '') {
+                        $sha256 = fetchPeerCertSha256($oHost, $oPort, $oSni);
+                        if ($sha256 !== null) {
+                            $tls['pinnedPeerCertSha256'] = $sha256;
+                        }
+                    }
+                }
+                unset($tls);
+            }
+        }
+        unset($ob);
+
+        $proxyIdx = $p['proxy_idx'] ?? 0;
+        if ($proxyIdx > 0 && isset($outbounds[$proxyIdx]) && empty($cfg['routing']['rules'])) {
+            $mainOb = $outbounds[$proxyIdx];
+            array_splice($outbounds, $proxyIdx, 1);
+            array_unshift($outbounds, $mainOb);
+        }
+
+        unset($cfg['stats'], $cfg['api'], $cfg['observatory']);
+        $cfg['log'] = ['loglevel' => 'warning'];
+        $cfg['inbounds'] = [[
+            'listen'   => $tunnel['listen_host'],
+            'port'     => (int) $tunnel['listen_port'],
+            'protocol' => 'socks',
+            'settings' => ['udp' => true],
+        ]];
+        $cfg['outbounds'] = array_values($outbounds);
+        return $cfg;
+    }
 
     $outbound = ['protocol' => $p['proto']];
     if ($p['proto'] === 'vless') {
@@ -897,10 +1145,55 @@ function defaultRouterConfig(): array
         'socks_port'        => 1070,
         'http_port'         => 7890,
         'api_port'          => SOCKS_XRAY_API_PORT,
+        'cn_port'           => 9090,
+        'dashboard_secret'  => '',
+        'default_dashboard' => 'zashboard',
+        'db_forward_domain' => '',
+        'db_forward_port'   => 0,
+        'db_forward_ssl'    => false,
+        'proxy_auth_user'   => '',
+        'proxy_auth_pass'   => '',
         'proxy_mode'        => 'rule',
         'global_target'     => 'direct',
         'sniffer'           => true,
         'disable_quic'      => true,
+        'udp_proxy'         => true,
+        'respect_rules'     => true,
+        'bypass_lan'        => true,
+        'router_self_proxy' => true,
+        'skip_proxy_address'=> false,
+        'china_ip_route'    => '0',
+        'common_ports_only' => false,
+        'common_ports'      => '21,22,23,53,80,123,143,443,465,587,853,993,995,8080,8443',
+        'ipv6_enable'       => false,
+        'ipv6_dns'          => false,
+        'delay_start'       => 0,
+        'log_size_kb'       => 1024,
+        'log_level'         => 'warning',
+        'dns_server'        => '1.1.1.1',
+        'fakeip_range'      => '198.18.0.1/16',
+        'fakeip_filter_mode'=> 'blacklist',
+        'custom_dns_bypass' => '',
+        'wan_ac_mode'       => '0',
+        'wan_ac_black_ips'  => '',
+        'wan_ac_black_ports'=> '',
+        'auto_restart'      => false,
+        'auto_restart_week' => '*',
+        'auto_restart_hour' => 4,
+        'geoip_custom_url'  => 'https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat',
+        'geosite_custom_url'=> 'https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat',
+        'urltest_tolerance' => 0,
+        'urltest_interval'  => 30,
+        'urltest_url'       => 'https://www.gstatic.com/generate_204',
+        'enable_tcp_concurrent' => false,
+        'enable_unified_delay'  => false,
+        'global_ua'         => '0',
+        'geodata_loader'    => 'standard',
+        'custom_hosts'      => '',
+        'overwrite_rules'   => '',
+        'subscriptions'     => [],
+        'auto_sub_update'   => false,
+        'auto_sub_interval' => 60,
         'auto_system_proxy' => true,
         'active_profile'    => 'default',
         'desired_state'     => 'stopped',
@@ -1144,64 +1437,93 @@ function parseRulePatterns(string $raw, string $matchType): array
 
 function saveRouterSettings(array $input): array
 {
-    $listenHost = trim((string) ($input['listen_host'] ?? '127.0.0.1'));
-    $socksPort  = (int) ($input['socks_port'] ?? 1070);
-    $httpPort   = (int) ($input['http_port'] ?? 7890);
-    $global     = trim((string) ($input['global_target'] ?? 'direct'));
-    $hasProxyMode = array_key_exists('proxy_mode', $input);
-    $proxyMode    = strtolower(trim((string) ($input['proxy_mode'] ?? 'rule')));
-    $hasSniffer     = array_key_exists('sniffer', $input);
-    $sniffer        = !empty($input['sniffer']);
-    $hasDisableQuic = array_key_exists('disable_quic', $input);
-    $disableQuic    = !empty($input['disable_quic']);
-    $hasAutoSys = array_key_exists('auto_system_proxy', $input);
-    $autoSys    = !empty($input['auto_system_proxy']);
-
-    if ($hasProxyMode && !in_array($proxyMode, ['rule', 'global', 'direct'], true)) {
-        throw new InvalidArgumentException('Modo de proxy inválido (usa rule, global o direct)');
-    }
-    if ($listenHost === '' || !filter_var($listenHost, FILTER_VALIDATE_IP)) {
-        throw new InvalidArgumentException('IP de escucha del Router inválida');
-    }
-    if ($socksPort < 1024 || $socksPort > 65535) {
-        throw new InvalidArgumentException('Puerto SOCKS5 del Router inválido (1024-65535)');
-    }
-    if ($httpPort !== 0 && ($httpPort < 1024 || $httpPort > 65535)) {
-        throw new InvalidArgumentException('Puerto HTTP del Router inválido (0 para desactivar, o 1024-65535)');
-    }
-    if ($httpPort === $socksPort) {
-        throw new InvalidArgumentException('El puerto HTTP y SOCKS5 del Router no pueden ser iguales');
-    }
-
-    return withDbLock(function () use ($listenHost, $socksPort, $httpPort, $global, $hasProxyMode, $proxyMode, $hasSniffer, $sniffer, $hasDisableQuic, $disableQuic, $hasAutoSys, $autoSys) {
+    return withDbLock(function () use ($input) {
         $tunnels = readDbRaw();
         $cfg = readRouterConfigRaw();
+
+        $listenHost = trim((string) ($input['listen_host'] ?? $cfg['listen_host'] ?? '127.0.0.1'));
+        $socksPort  = (int) ($input['socks_port'] ?? $cfg['socks_port'] ?? 1070);
+        $httpPort   = (int) ($input['http_port'] ?? $cfg['http_port'] ?? 7890);
+        $apiPort    = (int) ($input['api_port'] ?? $cfg['api_port'] ?? SOCKS_XRAY_API_PORT);
+        $cnPort     = (int) ($input['cn_port'] ?? $cfg['cn_port'] ?? 9090);
+        $global     = trim((string) ($input['global_target'] ?? $cfg['global_target'] ?? 'direct'));
+        $proxyMode  = strtolower(trim((string) ($input['proxy_mode'] ?? $cfg['proxy_mode'] ?? 'rule')));
+
+        if (!in_array($proxyMode, ['rule', 'global', 'direct'], true)) {
+            throw new InvalidArgumentException('Modo de proxy inválido (usa rule, global o direct)');
+        }
+        if ($listenHost === '' || !filter_var($listenHost, FILTER_VALIDATE_IP)) {
+            throw new InvalidArgumentException('IP de escucha del Router inválida');
+        }
+        if ($socksPort < 1024 || $socksPort > 65535) {
+            throw new InvalidArgumentException('Puerto SOCKS5 del Router inválido (1024-65535)');
+        }
+        if ($httpPort !== 0 && ($httpPort < 1024 || $httpPort > 65535)) {
+            throw new InvalidArgumentException('Puerto HTTP del Router inválido (0 para desactivar, o 1024-65535)');
+        }
+        if ($apiPort < 1024 || $apiPort > 65535) {
+            throw new InvalidArgumentException('Puerto API Xray inválido (1024-65535)');
+        }
+        if ($cnPort < 1024 || $cnPort > 65535) {
+            throw new InvalidArgumentException('Puerto Control Panel (cn_port) inválido (1024-65535)');
+        }
+        if ($httpPort === $socksPort) {
+            throw new InvalidArgumentException('El puerto HTTP y SOCKS5 del Router no pueden ser iguales');
+        }
+
         $global = validateRouterTarget($global, $tunnels, $cfg['groups'] ?? []);
         foreach ($tunnels as $t) {
             if ($t['listen_host'] === $listenHost) {
                 $tp = (int) $t['listen_port'];
-                if ($tp === $socksPort || ($httpPort > 0 && $tp === $httpPort)) {
+                if ($tp === $socksPort || ($httpPort > 0 && $tp === $httpPort) || $tp === $apiPort || $tp === $cnPort) {
                     throw new InvalidArgumentException("El puerto {$listenHost}:{$tp} ya está en uso por el servidor '{$t['name']}'");
                 }
             }
         }
+
         $cfg['listen_host']   = $listenHost;
         $cfg['socks_port']    = $socksPort;
         $cfg['http_port']     = $httpPort;
+        $cfg['api_port']      = $apiPort;
+        $cfg['cn_port']       = $cnPort;
         $cfg['global_target'] = $global;
-        if ($hasProxyMode) {
-            $cfg['proxy_mode'] = $proxyMode;
+        $cfg['proxy_mode']    = $proxyMode;
+
+        foreach ([
+            'sniffer', 'disable_quic', 'auto_system_proxy', 'udp_proxy', 'respect_rules',
+            'bypass_lan', 'router_self_proxy', 'skip_proxy_address', 'common_ports_only',
+            'ipv6_enable', 'ipv6_dns', 'db_forward_ssl', 'auto_restart',
+            'enable_tcp_concurrent', 'enable_unified_delay', 'auto_sub_update'
+        ] as $bk) {
+            if (array_key_exists($bk, $input)) {
+                $cfg[$bk] = !empty($input[$bk]);
+            }
         }
-        if ($hasSniffer) {
-            $cfg['sniffer'] = $sniffer;
+        foreach (['delay_start', 'log_size_kb', 'db_forward_port', 'auto_restart_hour', 'urltest_tolerance', 'urltest_interval', 'auto_sub_interval'] as $ik) {
+            if (array_key_exists($ik, $input)) {
+                $cfg[$ik] = max(0, (int) $input[$ik]);
+            }
         }
-        if ($hasDisableQuic) {
-            $cfg['disable_quic'] = $disableQuic;
+        if (array_key_exists('log_level', $input)) {
+            $ll = strtolower(trim((string) $input['log_level']));
+            if (in_array($ll, ['debug', 'info', 'warning', 'error', 'none'], true)) {
+                $cfg['log_level'] = $ll;
+            }
         }
-        if ($hasAutoSys) {
-            $cfg['auto_system_proxy'] = $autoSys;
+        foreach ([
+            'dashboard_secret', 'default_dashboard', 'db_forward_domain',
+            'proxy_auth_user', 'proxy_auth_pass', 'common_ports', 'dns_server',
+            'fakeip_range', 'fakeip_filter_mode', 'custom_dns_bypass',
+            'wan_ac_mode', 'wan_ac_black_ips', 'wan_ac_black_ports',
+            'china_ip_route', 'auto_restart_week', 'geoip_custom_url', 'geosite_custom_url',
+            'urltest_url', 'global_ua', 'geodata_loader', 'custom_hosts', 'overwrite_rules'
+        ] as $sk) {
+            if (array_key_exists($sk, $input)) {
+                $cfg[$sk] = (string) $input[$sk];
+            }
         }
-        $cfg['updated_at']    = date('c');
+        $cfg['dns_server'] = trim((string) ($cfg['dns_server'] ?? '1.1.1.1')) ?: '1.1.1.1';
+        $cfg['updated_at'] = date('c');
         writeRouterConfigRaw($cfg);
         return $cfg;
     });
@@ -1505,6 +1827,26 @@ function buildRouterXrayConfig(array $router): array
     };
 
     $apiPort = (int) ($router['api_port'] ?? SOCKS_XRAY_API_PORT);
+    $tunnelIdByName = [];
+    foreach ($tunnels as $t) {
+        $tunnelIdByName[strtolower(trim((string) $t['name']))] = $t['id'];
+    }
+    $groupIdByName = [];
+    foreach ($groupsById as $gid => $g) {
+        $groupIdByName[strtolower(trim((string) $g['name']))] = $gid;
+    }
+    $resolveNamedTarget = function (string $ref) use ($globalTarget, $tunnelsById, $groupsById, $tunnelIdByName, $groupIdByName): string {
+        $ref = trim($ref);
+        $lk = strtolower($ref);
+        if ($lk === 'direct' || $lk === 'directo') return 'direct';
+        if ($lk === 'block' || $lk === 'reject' || $lk === 'bloquear') return 'block';
+        if ($lk === 'proxy') return $globalTarget;
+        if (isset($groupsById[$ref]) || isset($tunnelsById[$ref])) return $ref;
+        if (isset($groupIdByName[$lk])) return $groupIdByName[$lk];
+        if (isset($tunnelIdByName[$lk])) return $tunnelIdByName[$lk];
+        return 'direct';
+    };
+
     $xrayRules = [
         [
             'type'        => 'field',
@@ -1512,6 +1854,31 @@ function buildRouterXrayConfig(array $router): array
             'outboundTag' => 'api',
         ],
     ];
+    if (!empty($router['bypass_lan']) && $proxyMode !== 'direct') {
+        $xrayRules[] = [
+            'type'        => 'field',
+            'ip'          => ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '127.0.0.0/8'],
+            'outboundTag' => 'direct',
+        ];
+    }
+    $wanBlackIps = trim((string) ($router['wan_ac_black_ips'] ?? ''));
+    if ($wanBlackIps !== '' && $proxyMode !== 'direct') {
+        $bIps = [];
+        foreach (preg_split('/[\r\n,;]+/', $wanBlackIps) ?: [] as $ipLine) {
+            $ipClean = trim($ipLine);
+            if ($ipClean !== '') $bIps[] = $ipClean;
+        }
+        if ($bIps) {
+            $xrayRules[] = ['type' => 'field', 'ip' => $bIps, 'outboundTag' => 'direct'];
+        }
+    }
+    $wanBlackPorts = trim((string) ($router['wan_ac_black_ports'] ?? ''));
+    if ($wanBlackPorts !== '' && $proxyMode !== 'direct') {
+        $pClean = implode(',', array_values(array_filter(array_map('trim', preg_split('/[\s,;]+/', $wanBlackPorts) ?: []))));
+        if ($pClean !== '') {
+            $xrayRules[] = ['type' => 'field', 'port' => $pClean, 'outboundTag' => 'direct'];
+        }
+    }
     if (!empty($router['disable_quic']) && $proxyMode !== 'direct') {
         $xrayRules[] = [
             'type'        => 'field',
@@ -1520,8 +1887,44 @@ function buildRouterXrayConfig(array $router): array
             'outboundTag' => 'block',
         ];
     }
+    $customDnsBypass = trim((string) ($router['custom_dns_bypass'] ?? ''));
+    if ($customDnsBypass !== '' && $proxyMode !== 'direct') {
+        $bDoms = [];
+        foreach (preg_split('/[\r\n,;]+/', $customDnsBypass) ?: [] as $ln) {
+            $d = strtolower(ltrim(trim($ln), '.'));
+            if ($d !== '' && preg_match('/^[a-z0-9._-]+$/', $d)) {
+                $bDoms[] = 'domain:' . $d;
+            }
+        }
+        if ($bDoms) {
+            $xrayRules[] = ['type' => 'field', 'domain' => $bDoms, 'outboundTag' => 'direct'];
+        }
+    }
 
     if ($proxyMode === 'rule') {
+        $overwriteRaw = trim((string) ($router['overwrite_rules'] ?? ''));
+        if ($overwriteRaw !== '') {
+            foreach (preg_split('/\r?\n/', $overwriteRaw) ?: [] as $rawLn) {
+                $ln = ltrim(trim($rawLn), '- ');
+                if ($ln === '' || str_starts_with($ln, '#')) continue;
+                $parts = array_map('trim', explode(',', $ln));
+                if (count($parts) < 3) continue;
+                $kind = strtoupper($parts[0]);
+                $val  = $parts[1];
+                $dest = $resolveFieldTarget($resolveNamedTarget($parts[2]));
+                if ($kind === 'DOMAIN') {
+                    $xrayRules[] = array_merge(['type' => 'field', 'domain' => ['full:' . strtolower($val)]], $dest);
+                } elseif ($kind === 'DOMAIN-SUFFIX') {
+                    $xrayRules[] = array_merge(['type' => 'field', 'domain' => ['domain:' . strtolower($val)]], $dest);
+                } elseif ($kind === 'DOMAIN-KEYWORD') {
+                    $xrayRules[] = array_merge(['type' => 'field', 'domain' => ['keyword:' . strtolower($val)]], $dest);
+                } elseif ($kind === 'IP-CIDR' || $kind === 'IP-CIDR6') {
+                    $xrayRules[] = array_merge(['type' => 'field', 'ip' => [$val]], $dest);
+                } elseif ($kind === 'DST-PORT') {
+                    $xrayRules[] = array_merge(['type' => 'field', 'port' => $val], $dest);
+                }
+            }
+        }
         foreach ($router['rules'] ?? [] as $r) {
             if (empty($r['enabled'])) {
                 continue;
@@ -1657,22 +2060,36 @@ function buildRouterXrayConfig(array $router): array
         ? ['enabled' => true, 'destOverride' => ['http', 'tls', 'quic'], 'routeOnly' => false]
         : ['enabled' => false];
 
+    $udpEnabled = array_key_exists('udp_proxy', $router) ? !empty($router['udp_proxy']) : true;
+    $authUser = trim((string) ($router['proxy_auth_user'] ?? ''));
+    $authPass = (string) ($router['proxy_auth_pass'] ?? '');
+    $hasAuth  = ($authUser !== '' && $authPass !== '');
+    $socksSettings = ['udp' => $udpEnabled];
+    if ($hasAuth) {
+        $socksSettings['auth'] = 'password';
+        $socksSettings['accounts'] = [['user' => $authUser, 'pass' => $authPass]];
+    }
+
     $inbounds = [[
         'tag'      => 'socks-in',
         'listen'   => $router['listen_host'],
         'port'     => (int) $router['socks_port'],
         'protocol' => 'socks',
-        'settings' => ['udp' => true],
+        'settings' => $socksSettings,
         'sniffing' => $sniffCfg,
     ]];
     if ((int) ($router['http_port'] ?? 0) > 0) {
-        $inbounds[] = [
+        $httpIn = [
             'tag'      => 'http-in',
             'listen'   => $router['listen_host'],
             'port'     => (int) $router['http_port'],
             'protocol' => 'http',
             'sniffing' => $sniffCfg,
         ];
+        if ($hasAuth) {
+            $httpIn['settings'] = ['accounts' => [['user' => $authUser, 'pass' => $authPass]]];
+        }
+        $inbounds[] = $httpIn;
     }
 
     $routing = [
@@ -1687,9 +2104,35 @@ function buildRouterXrayConfig(array $router): array
     if ($observedTags) {
         $apiServices[] = 'ObservatoryService';
     }
+    $logLevel = strtolower(trim((string) ($router['log_level'] ?? 'warning')));
+    if (!in_array($logLevel, ['debug', 'info', 'warning', 'error', 'none'], true)) {
+        $logLevel = 'warning';
+    }
+    $dnsServer = trim((string) ($router['dns_server'] ?? '1.1.1.1')) ?: '1.1.1.1';
+    $dnsBlock = ['servers' => [$dnsServer]];
+    $customHostsRaw = trim((string) ($router['custom_hosts'] ?? ''));
+    if ($customHostsRaw !== '') {
+        $hostsMap = [];
+        foreach (preg_split('/\r?\n/', $customHostsRaw) ?: [] as $hline) {
+            $hline = trim(preg_replace('/#.*$/', '', $hline) ?? '');
+            if ($hline === '') continue;
+            $parts = preg_split('/[\s:=]+/', $hline);
+            if (count($parts) >= 2) {
+                if (filter_var($parts[0], FILTER_VALIDATE_IP)) {
+                    $hostsMap[strtolower($parts[1])] = $parts[0];
+                } elseif (filter_var($parts[1], FILTER_VALIDATE_IP)) {
+                    $hostsMap[strtolower($parts[0])] = $parts[1];
+                }
+            }
+        }
+        if ($hostsMap) {
+            $dnsBlock['hosts'] = $hostsMap;
+        }
+    }
 
     $cfg = [
-        'log'       => ['loglevel' => 'warning'],
+        'log'       => ['loglevel' => $logLevel],
+        'dns'       => $dnsBlock,
         'stats'     => new stdClass(),
         'api'       => [
             'tag'      => 'api',
@@ -1709,10 +2152,15 @@ function buildRouterXrayConfig(array $router): array
         'routing'   => $routing,
     ];
     if ($observedTags) {
+        $probeUrl = trim((string) ($router['urltest_url'] ?? ''));
+        if ($probeUrl === '' || $probeUrl === '0') {
+            $probeUrl = 'https://www.gstatic.com/generate_204';
+        }
+        $probeSec = max(10, (int) ($router['urltest_interval'] ?? 30));
         $cfg['observatory'] = [
             'subjectSelector' => array_keys($observedTags),
-            'probeURL'        => 'https://www.gstatic.com/generate_204',
-            'probeInterval'   => '30s',
+            'probeURL'        => $probeUrl,
+            'probeInterval'   => $probeSec . 's',
         ];
     }
     return $cfg;
@@ -2093,6 +2541,46 @@ function getDesktopSyncRuntime(): array
     ];
 }
 
+function clashBridgePidFile(): string
+{
+    return SOCKS_DATA_DIR . '/clash_bridge.pid';
+}
+
+function stopClashBridge(): void
+{
+    $pid = readPidFile(clashBridgePidFile());
+    if ($pid) {
+        killPidTree($pid);
+    }
+    clearPidFile(clashBridgePidFile());
+}
+
+function ensureClashBridgeRunning(?array $router = null): bool
+{
+    $router = $router ?? loadRouterConfig();
+    $host = (string) ($router['listen_host'] ?: '127.0.0.1');
+    $cnPort = (int) ($router['cn_port'] ?? 9090);
+    $pid = readPidFile(clashBridgePidFile());
+    if (isPidAlive($pid) && isPortListening($host, $cnPort)) {
+        return true;
+    }
+    stopClashBridge();
+    $bridge = __DIR__ . '/clash_bridge.py';
+    if (!file_exists($bridge)) {
+        return false;
+    }
+    $cmd = sprintf('setsid nohup /usr/bin/python3 %s >/dev/null 2>&1 < /dev/null &', escapeshellarg($bridge));
+    exec($cmd);
+    $dl = microtime(true) + 1.5;
+    while (microtime(true) < $dl) {
+        if (isPortListening($host, $cnPort)) {
+            return true;
+        }
+        usleep(80_000);
+    }
+    return isPortListening($host, $cnPort);
+}
+
 function stopRouter(): void
 {
     setRouterDesiredState('stopped');
@@ -2101,6 +2589,7 @@ function stopRouter(): void
 
     killPidTree($procPid);
     killPidTree($runnerPid);
+    stopClashBridge();
 
     clearPidFile(sshPidFile(SOCKS_ROUTER_ID));
     clearPidFile(runnerPidFile(SOCKS_ROUTER_ID));
@@ -2151,6 +2640,8 @@ function startRouter(): void
         escapeshellarg(SOCKS_ROUTER_ID)
     );
     exec($cmd);
+
+    ensureClashBridgeRunning($router);
 
     $deadline = microtime(true) + 2.5;
     while (microtime(true) < $deadline) {
@@ -2850,4 +3341,907 @@ function closeRouterConnections(): bool
         @unlink(SOCKS_ROUTER_STATS_FILE);
     }
     return reloadRouterIfRunning();
+}
+
+function yamlScalarStr($val): string
+{
+    if (is_bool($val)) {
+        return $val ? 'true' : 'false';
+    }
+    if (is_int($val) || is_float($val)) {
+        return (string) $val;
+    }
+    $s = (string) $val;
+    if ($s === '') {
+        return '""';
+    }
+    if (preg_match('/^[a-zA-Z0-9._\/:@-]+$/', $s) && !in_array(strtolower($s), ['true', 'false', 'null', 'yes', 'no'], true)) {
+        return $s;
+    }
+    return '"' . str_replace(['\\', '"', "\n", "\r"], ['\\\\', '\\"', '\\n', '\\r'], $s) . '"';
+}
+
+function stripYamlInlineComment(string $line): string
+{
+    $inSingle = false;
+    $inDouble = false;
+    $escaped  = false;
+    $len = strlen($line);
+    for ($i = 0; $i < $len; $i++) {
+        $ch = $line[$i];
+        if ($escaped) {
+            $escaped = false;
+            continue;
+        }
+        if ($inDouble && $ch === '\\') {
+            $escaped = true;
+            continue;
+        }
+        if (!$inSingle && $ch === '"') {
+            $inDouble = !$inDouble;
+        } elseif (!$inDouble && $ch === "'") {
+            $inSingle = !$inSingle;
+        } elseif (!$inSingle && !$inDouble && $ch === '#') {
+            if ($i === 0 || $line[$i - 1] === ' ' || $line[$i - 1] === "\t") {
+                return rtrim(substr($line, 0, $i));
+            }
+        }
+    }
+    return rtrim($line);
+}
+
+function parseYamlScalar(string $raw)
+{
+    $raw = trim($raw);
+    if ($raw === '' || $raw === '~' || strcasecmp($raw, 'null') === 0) {
+        return '';
+    }
+    if (strcasecmp($raw, 'true') === 0) {
+        return true;
+    }
+    if (strcasecmp($raw, 'false') === 0) {
+        return false;
+    }
+    if ($raw === '[]') {
+        return [];
+    }
+    if (preg_match('/^-?\d+$/', $raw)) {
+        return (int) $raw;
+    }
+    if (strlen($raw) >= 2 && $raw[0] === '"' && $raw[strlen($raw) - 1] === '"') {
+        return str_replace(['\\n', '\\r', '\\"', '\\\\'], ["\n", "\r", '"', '\\'], substr($raw, 1, -1));
+    }
+    if (strlen($raw) >= 2 && $raw[0] === "'" && $raw[strlen($raw) - 1] === "'") {
+        return str_replace("''", "'", substr($raw, 1, -1));
+    }
+    return $raw;
+}
+
+function splitYamlKeyVal(string $line): ?array
+{
+    $inSingle = false;
+    $inDouble = false;
+    $escaped  = false;
+    $len = strlen($line);
+    for ($i = 0; $i < $len; $i++) {
+        $ch = $line[$i];
+        if ($escaped) {
+            $escaped = false;
+            continue;
+        }
+        if ($inDouble && $ch === '\\') {
+            $escaped = true;
+            continue;
+        }
+        if (!$inSingle && $ch === '"') {
+            $inDouble = !$inDouble;
+        } elseif (!$inDouble && $ch === "'") {
+            $inSingle = !$inSingle;
+        } elseif (!$inSingle && !$inDouble && $ch === ':') {
+            if ($i + 1 === $len || $line[$i + 1] === ' ' || $line[$i + 1] === "\t") {
+                $key = trim((string) parseYamlScalar(substr($line, 0, $i)));
+                $rest = ltrim(substr($line, $i + 1));
+                return [$key, $rest];
+            }
+        }
+    }
+    return null;
+}
+
+function nextNonEmptyYamlLine(array $lines, int $idx): ?array
+{
+    $total = count($lines);
+    while ($idx < $total) {
+        $raw = $lines[$idx];
+        $clean = stripYamlInlineComment($raw);
+        $trimmed = ltrim($clean, ' ');
+        if ($trimmed !== '') {
+            $indent = strlen($clean) - strlen($trimmed);
+            return [$idx, $indent, $trimmed];
+        }
+        $idx++;
+    }
+    return null;
+}
+
+function parseYamlBlock(array $lines, int &$idx, int $expectedIndent)
+{
+    $peek = nextNonEmptyYamlLine($lines, $idx);
+    if ($peek === null) {
+        return [];
+    }
+    [$firstIdx, $firstIndent, $firstTrim] = $peek;
+    $idx = $firstIdx;
+    if ($firstIndent < $expectedIndent) {
+        return [];
+    }
+
+    $isList = ($firstTrim === '-' || str_starts_with($firstTrim, '- '));
+    if ($isList) {
+        $list = [];
+        while (($cur = nextNonEmptyYamlLine($lines, $idx)) !== null) {
+            [$curIdx, $curIndent, $curTrim] = $cur;
+            if ($curIndent < $firstIndent || ($curIndent === $firstIndent && $curTrim !== '-' && !str_starts_with($curTrim, '- '))) {
+                break;
+            }
+            if ($curIndent > $firstIndent) {
+                throw new InvalidArgumentException('Indentación YAML inválida en la línea ' . ($curIdx + 1));
+            }
+            $idx = $curIdx + 1;
+            $rest = $curTrim === '-' ? '' : ltrim(substr($curTrim, 1));
+            $kv = $rest !== '' ? splitYamlKeyVal($rest) : null;
+            if ($kv !== null) {
+                $item = [];
+                $itemIndent = $curIndent + 2;
+                [$k, $vRaw] = $kv;
+                if ($vRaw === '') {
+                    $nxt = nextNonEmptyYamlLine($lines, $idx);
+                    if ($nxt !== null && ($nxt[1] > $itemIndent || ($nxt[1] === $itemIndent && ($nxt[2] === '-' || str_starts_with($nxt[2], '- '))))) {
+                        $item[$k] = parseYamlBlock($lines, $idx, $nxt[1]);
+                    } else {
+                        $item[$k] = [];
+                    }
+                } else {
+                    $item[$k] = parseYamlScalar($vRaw);
+                }
+                while (($nxt = nextNonEmptyYamlLine($lines, $idx)) !== null) {
+                    [$nIdx, $nIndent, $nTrim] = $nxt;
+                    if ($nIndent < $itemIndent || ($nIndent === $firstIndent && ($nTrim === '-' || str_starts_with($nTrim, '- ')))) {
+                        break;
+                    }
+                    $nKv = splitYamlKeyVal($nTrim);
+                    if ($nKv === null) {
+                        throw new InvalidArgumentException('Se esperaba clave YAML válida en la línea ' . ($nIdx + 1));
+                    }
+                    $idx = $nIdx + 1;
+                    [$nk, $nvRaw] = $nKv;
+                    if ($nvRaw === '') {
+                        $sub = nextNonEmptyYamlLine($lines, $idx);
+                        if ($sub !== null && ($sub[1] > $nIndent || ($sub[1] === $nIndent && ($sub[2] === '-' || str_starts_with($sub[2], '- '))))) {
+                            $item[$nk] = parseYamlBlock($lines, $idx, $sub[1]);
+                        } else {
+                            $item[$nk] = [];
+                        }
+                    } else {
+                        $item[$nk] = parseYamlScalar($nvRaw);
+                    }
+                }
+                $list[] = $item;
+            } elseif ($rest === '') {
+                $sub = nextNonEmptyYamlLine($lines, $idx);
+                if ($sub !== null && $sub[1] > $curIndent) {
+                    $list[] = parseYamlBlock($lines, $idx, $sub[1]);
+                } else {
+                    $list[] = '';
+                }
+            } else {
+                $list[] = parseYamlScalar($rest);
+            }
+        }
+        return $list;
+    }
+
+    $map = [];
+    while (($cur = nextNonEmptyYamlLine($lines, $idx)) !== null) {
+        [$curIdx, $curIndent, $curTrim] = $cur;
+        if ($curIndent < $firstIndent || $curTrim === '-' || str_starts_with($curTrim, '- ')) {
+            break;
+        }
+        if ($curIndent > $firstIndent) {
+            throw new InvalidArgumentException('Indentación YAML inesperada en la línea ' . ($curIdx + 1));
+        }
+        $kv = splitYamlKeyVal($curTrim);
+        if ($kv === null) {
+            throw new InvalidArgumentException('Sintaxis YAML inválida en la línea ' . ($curIdx + 1) . ": {$curTrim}");
+        }
+        $idx = $curIdx + 1;
+        [$k, $vRaw] = $kv;
+        if ($vRaw === '') {
+            $nxt = nextNonEmptyYamlLine($lines, $idx);
+            if ($nxt !== null && ($nxt[1] > $curIndent || ($nxt[1] === $curIndent && ($nxt[2] === '-' || str_starts_with($nxt[2], '- '))))) {
+                $map[$k] = parseYamlBlock($lines, $idx, $nxt[1]);
+            } else {
+                $map[$k] = [];
+            }
+        } else {
+            $map[$k] = parseYamlScalar($vRaw);
+        }
+    }
+    return $map;
+}
+
+function parseSimpleYaml(string $yamlText): array
+{
+    $yamlText = str_replace(["\r\n", "\r"], "\n", $yamlText);
+    $lines = explode("\n", $yamlText);
+    $idx = 0;
+    $res = parseYamlBlock($lines, $idx, 0);
+    return is_array($res) ? $res : [];
+}
+
+function exportOpenClashYaml(string $scope = 'full'): string
+{
+    $router  = loadRouterConfig();
+    $tunnels = loadTunnels();
+    $tById = [];
+    foreach ($tunnels as $t) {
+        $tById[$t['id']] = $t;
+    }
+    $gById = [];
+    foreach ($router['groups'] ?? [] as $g) {
+        $gById[$g['id']] = $g;
+    }
+
+    $lines = [
+        '# OpenClash Mod YAML (' . ($router['active_profile'] ?? 'default') . ') — Editable para Servidores y Reglas',
+    ];
+
+    if ($scope === 'full' || $scope === 'rules') {
+        $lines[] = 'proxy-mode: ' . yamlScalarStr($router['proxy_mode'] ?? 'rule');
+        $lines[] = 'sniffer: ' . yamlScalarStr(!empty($router['sniffer']));
+        $lines[] = 'disable-quic: ' . yamlScalarStr(!empty($router['disable_quic']));
+        $gt = (string) ($router['global_target'] ?? 'direct');
+        $gtLabel = $gById[$gt]['name'] ?? $tById[$gt]['name'] ?? $gt;
+        $lines[] = 'global-target: ' . yamlScalarStr($gtLabel);
+    }
+
+    if ($scope === 'full' || $scope === 'servers') {
+        $lines[] = '';
+        $lines[] = 'proxies:';
+        if (!$tunnels) {
+            $lines[] = '  []';
+        }
+        foreach ($tunnels as $t) {
+            $type = $t['type'] ?? 'ssh';
+            $lines[] = '  - id: ' . yamlScalarStr($t['id']);
+            $lines[] = '    name: ' . yamlScalarStr($t['name']);
+            $lines[] = '    type: ' . yamlScalarStr($type === 'xray' ? ($t['proto'] ?? 'xray') : 'ssh');
+            $lines[] = '    listen-host: ' . yamlScalarStr($t['listen_host']);
+            $lines[] = '    listen-port: ' . (int) $t['listen_port'];
+            $lines[] = '    auto-reconnect: ' . yamlScalarStr(!empty($t['auto_reconnect']));
+            if ($type === 'ssh') {
+                $lines[] = '    server: ' . yamlScalarStr($t['ssh_host'] ?? '');
+                $lines[] = '    port: ' . (int) ($t['ssh_port'] ?? 22);
+                $lines[] = '    username: ' . yamlScalarStr($t['ssh_user'] ?? '');
+                $lines[] = '    password: ' . yamlScalarStr($t['ssh_pass'] ?? '');
+            } else {
+                $lines[] = '    uri: ' . yamlScalarStr($t['uri'] ?? '');
+            }
+            if (($t['notes'] ?? '') !== '') {
+                $lines[] = '    notes: ' . yamlScalarStr($t['notes']);
+            }
+        }
+    }
+
+    if ($scope === 'full' || $scope === 'rules') {
+        $lines[] = '';
+        $lines[] = 'proxy-groups:';
+        $groups = $router['groups'] ?? [];
+        if (!$groups) {
+            $lines[] = '  []';
+        }
+        foreach ($groups as $g) {
+            $lines[] = '  - id: ' . yamlScalarStr($g['id']);
+            $lines[] = '    name: ' . yamlScalarStr($g['name']);
+            $lines[] = '    type: ' . yamlScalarStr(($g['type'] ?? 'failover') === 'load_balance' ? 'load-balance' : 'failover');
+            $lines[] = '    fallback: ' . yamlScalarStr($g['fallback'] ?? 'direct');
+            $lines[] = '    members:';
+            foreach ($g['members'] ?? [] as $mid) {
+                $mName = $tById[$mid]['name'] ?? $mid;
+                $lines[] = '      - ' . yamlScalarStr($mName);
+            }
+        }
+
+        $providers = loadRuleProvidersAll();
+        $lines[] = '';
+        $lines[] = 'rules:';
+        $rules = $router['rules'] ?? [];
+        if (!$rules) {
+            $lines[] = '  []';
+        }
+        foreach ($rules as $r) {
+            $lines[] = '  - id: ' . yamlScalarStr($r['id']);
+            $lines[] = '    name: ' . yamlScalarStr($r['name']);
+            $lines[] = '    enabled: ' . yamlScalarStr(!empty($r['enabled']));
+            $lines[] = '    match-type: ' . yamlScalarStr($r['match_type'] ?? 'domain');
+            $rtgt = (string) ($r['target'] ?? 'direct');
+            $rLabel = $gById[$rtgt]['name'] ?? $tById[$rtgt]['name'] ?? $rtgt;
+            $lines[] = '    target: ' . yamlScalarStr($rLabel);
+            $pid = (string) ($r['provider_id'] ?? '');
+            if ($pid !== '' && isset($providers[$pid]) && count($r['patterns'] ?? []) === count($providers[$pid]['patterns'] ?? [])) {
+                $lines[] = '    provider: ' . yamlScalarStr($pid) . ' # ' . count($r['patterns']) . ' patrones';
+            } else {
+                $lines[] = '    patterns:';
+                foreach ($r['patterns'] ?? [] as $pat) {
+                    $lines[] = '      - ' . yamlScalarStr($pat);
+                }
+            }
+        }
+    }
+
+    return implode("\n", $lines) . "\n";
+}
+
+function importOpenClashYaml(string $yamlText, string $scope = 'full'): array
+{
+    $doc = parseSimpleYaml($yamlText);
+    if (!is_array($doc)) {
+        throw new InvalidArgumentException('El YAML está vacío o tiene un formato raíz inválido');
+    }
+
+    $providers = loadRuleProvidersAll();
+    $applyServers = ($scope === 'servers') || ($scope === 'full' && array_key_exists('proxies', $doc));
+    $applyRules   = ($scope === 'rules') || ($scope === 'full' && (
+        array_key_exists('rules', $doc) ||
+        array_key_exists('proxy-groups', $doc) ||
+        array_key_exists('proxy-mode', $doc) ||
+        array_key_exists('global-target', $doc)
+    ));
+
+    if (!$applyServers && !$applyRules) {
+        throw new InvalidArgumentException('No se encontraron secciones proxies, proxy-groups ni rules en el YAML');
+    }
+
+    $serversCount = 0;
+    $rulesCount   = 0;
+
+    $updatedRouter = withDbLock(function () use ($doc, $providers, $applyServers, $applyRules, &$serversCount, &$rulesCount) {
+        $existingTunnels = readDbRaw();
+        $oldById = [];
+        foreach ($existingTunnels as $et) {
+            $oldById[$et['id']] = $et;
+        }
+        $router = readRouterConfigRaw();
+        $now = date('c');
+
+        $tunnels = $existingTunnels;
+        if ($applyServers) {
+            if (!isset($doc['proxies']) || !is_array($doc['proxies'])) {
+                throw new InvalidArgumentException('Falta la lista proxies: en el YAML');
+            }
+            $newTunnels = [];
+            $usedPorts  = [];
+            foreach ($doc['proxies'] as $i => $item) {
+                if (!is_array($item)) {
+                    throw new InvalidArgumentException('Entrada de servidor inválida en proxies[' . $i . ']');
+                }
+                $id = trim((string) ($item['id'] ?? ''));
+                $rawType = strtolower(trim((string) ($item['type'] ?? 'ssh')));
+                $type = $rawType === 'ssh' ? 'ssh' : 'xray';
+                $name = trim((string) ($item['name'] ?? ''));
+                $listenHost = trim((string) ($item['listen-host'] ?? $item['listen_host'] ?? '127.0.0.1'));
+                $listenPort = (int) ($item['listen-port'] ?? $item['listen_port'] ?? (1080 + $i));
+                $autoReconn = array_key_exists('auto-reconnect', $item)
+                    ? !empty($item['auto-reconnect'])
+                    : (array_key_exists('auto_reconnect', $item) ? !empty($item['auto_reconnect']) : true);
+                $notes = trim((string) ($item['notes'] ?? ''));
+
+                if ($listenHost === '' || !filter_var($listenHost, FILTER_VALIDATE_IP)) {
+                    throw new InvalidArgumentException("IP de escucha inválida en proxy #" . ($i + 1));
+                }
+                if ($listenPort < 1024 || $listenPort > 65535) {
+                    throw new InvalidArgumentException("Puerto local inválido ({$listenPort}) en proxy #" . ($i + 1));
+                }
+                if (($router['listen_host'] ?? '') === $listenHost && (
+                    (int) ($router['socks_port'] ?? 0) === $listenPort ||
+                    ((int) ($router['http_port'] ?? 0) > 0 && (int) $router['http_port'] === $listenPort)
+                )) {
+                    throw new InvalidArgumentException("El puerto {$listenHost}:{$listenPort} está reservado por OpenClash Gateway");
+                }
+                $portKey = "{$listenHost}:{$listenPort}";
+                if (isset($usedPorts[$portKey])) {
+                    throw new InvalidArgumentException("Puerto local duplicado en YAML: {$portKey}");
+                }
+                $usedPorts[$portKey] = true;
+
+                if ($id === '' || !preg_match('/^[a-zA-Z0-9_-]+$/', $id)) {
+                    $id = 'tun-' . bin2hex(random_bytes(4));
+                }
+                $prev = $oldById[$id] ?? null;
+
+                $entry = [
+                    'id'             => $id,
+                    'type'           => $type,
+                    'name'           => $name,
+                    'listen_host'    => $listenHost,
+                    'listen_port'    => $listenPort,
+                    'auto_reconnect' => $autoReconn,
+                    'desired_state'  => $prev['desired_state'] ?? 'stopped',
+                    'notes'          => $notes,
+                    'created_at'     => $prev['created_at'] ?? $now,
+                    'updated_at'     => $now,
+                ];
+
+                if ($type === 'ssh') {
+                    $sshHost = trim((string) ($item['server'] ?? $item['ssh_host'] ?? ''));
+                    $sshPort = (int) ($item['port'] ?? $item['ssh_port'] ?? 22);
+                    $sshUser = trim((string) ($item['username'] ?? $item['ssh_user'] ?? ''));
+                    $sshPass = (string) ($item['password'] ?? $item['ssh_pass'] ?? '');
+                    if ($sshHost === '' || $sshUser === '' || $sshPass === '') {
+                        throw new InvalidArgumentException("Falta server/username/password en SSH proxy '" . ($name ?: $id) . "'");
+                    }
+                    if ($entry['name'] === '') {
+                        $entry['name'] = $sshHost;
+                    }
+                    $entry['ssh_host'] = $sshHost;
+                    $entry['ssh_port'] = $sshPort;
+                    $entry['ssh_user'] = $sshUser;
+                    $entry['ssh_pass'] = $sshPass;
+                } else {
+                    $uri = trim((string) ($item['uri'] ?? ''));
+                    if ($uri === '' && isset($item['server'])) {
+                        $clashFlat = [
+                            'protocol' => $rawType,
+                            'address'  => (string) $item['server'],
+                            'port'     => (int) ($item['port'] ?? 443),
+                            'id'       => (string) ($item['uuid'] ?? $item['password'] ?? $item['id'] ?? ''),
+                            'network'  => strtolower((string) ($item['network'] ?? 'tcp')),
+                            'security' => !empty($item['reality-opts']) ? 'reality' : (!empty($item['tls']) || $rawType === 'trojan' ? 'tls' : 'none'),
+                            'sni'      => (string) ($item['servername'] ?? $item['sni'] ?? ''),
+                            'fp'       => (string) ($item['client-fingerprint'] ?? ''),
+                            'allowInsecure' => !empty($item['skip-cert-verify']),
+                        ];
+                        if (!empty($item['flow'])) $clashFlat['flow'] = (string) $item['flow'];
+                        if (!empty($item['ws-opts']) && is_array($item['ws-opts'])) {
+                            if (!empty($item['ws-opts']['path'])) $clashFlat['path'] = (string) $item['ws-opts']['path'];
+                            if (!empty($item['ws-opts']['headers']['Host'])) $clashFlat['host'] = (string) $item['ws-opts']['headers']['Host'];
+                        }
+                        if (!empty($item['grpc-opts']['grpc-service-name'])) {
+                            $clashFlat['serviceName'] = (string) $item['grpc-opts']['grpc-service-name'];
+                        }
+                        if (!empty($item['reality-opts']) && is_array($item['reality-opts'])) {
+                            $clashFlat['pbk'] = (string) ($item['reality-opts']['public-key'] ?? '');
+                            $clashFlat['sid'] = (string) ($item['reality-opts']['short-id'] ?? '');
+                        }
+                        $uri = json_encode($clashFlat, JSON_UNESCAPED_SLASHES);
+                    }
+                    $p = parseXrayUri($uri);
+                    if ($entry['name'] === '') {
+                        $entry['name'] = $p['name'] !== '' ? $p['name'] : $p['host'];
+                    }
+                    $entry['uri']          = $uri;
+                    $entry['proto']        = $p['proto'];
+                    $entry['remote_label'] = $p['label'];
+                }
+                $newTunnels[] = $entry;
+            }
+            $tunnels = $newTunnels;
+            writeDbRaw($tunnels);
+        }
+        $serversCount = count($tunnels);
+
+        $tunnelIdByName = [];
+        $tunnelValidIds = [];
+        foreach ($tunnels as $t) {
+            $tunnelValidIds[$t['id']] = true;
+            $tunnelIdByName[strtolower(trim($t['name']))] = $t['id'];
+        }
+
+        $resolveServerId = function (string $ref) use ($tunnelValidIds, $tunnelIdByName): string {
+            $ref = trim($ref);
+            if (isset($tunnelValidIds[$ref])) {
+                return $ref;
+            }
+            $lk = strtolower($ref);
+            if (isset($tunnelIdByName[$lk])) {
+                return $tunnelIdByName[$lk];
+            }
+            throw new InvalidArgumentException("Servidor no encontrado en YAML: '{$ref}'");
+        };
+
+        if ($applyRules) {
+            if (array_key_exists('proxy-mode', $doc)) {
+                $pm = strtolower(trim((string) $doc['proxy-mode']));
+                if (!in_array($pm, ['rule', 'global', 'direct'], true)) {
+                    throw new InvalidArgumentException("proxy-mode inválido: {$pm}");
+                }
+                $router['proxy_mode'] = $pm;
+            }
+            if (array_key_exists('sniffer', $doc)) {
+                $router['sniffer'] = !empty($doc['sniffer']);
+            }
+            if (array_key_exists('disable-quic', $doc)) {
+                $router['disable_quic'] = !empty($doc['disable-quic']);
+            }
+
+            if (array_key_exists('proxy-groups', $doc)) {
+                if (!is_array($doc['proxy-groups'])) {
+                    throw new InvalidArgumentException('proxy-groups debe ser una lista YAML');
+                }
+                $groups = [];
+                foreach ($doc['proxy-groups'] as $gi => $gItem) {
+                    if (!is_array($gItem)) {
+                        throw new InvalidArgumentException('Grupo inválido en proxy-groups[' . $gi . ']');
+                    }
+                    $gid = trim((string) ($gItem['id'] ?? ''));
+                    if ($gid === '' || !preg_match('/^[a-zA-Z0-9_-]+$/', $gid)) {
+                        $gid = 'grp-' . bin2hex(random_bytes(4));
+                    }
+                    $gName = trim((string) ($gItem['name'] ?? $gid));
+                    $rawGType = strtolower(trim((string) ($gItem['type'] ?? 'failover')));
+                    $gType = in_array($rawGType, ['load-balance', 'load_balance'], true) ? 'load_balance' : 'failover';
+                    $fb = strtolower(trim((string) ($gItem['fallback'] ?? 'direct')));
+                    if (!in_array($fb, ['direct', 'block'], true)) {
+                        $fb = 'direct';
+                    }
+                    $rawMembers = $gItem['members'] ?? $gItem['proxies'] ?? [];
+                    if (!is_array($rawMembers)) {
+                        $rawMembers = [];
+                    }
+                    $members = [];
+                    foreach ($rawMembers as $mRef) {
+                        $mid = $resolveServerId((string) $mRef);
+                        if (!in_array($mid, $members, true)) {
+                            $members[] = $mid;
+                        }
+                    }
+                    if (!$members) {
+                        throw new InvalidArgumentException("El grupo '{$gName}' debe tener al menos un miembro en members:");
+                    }
+                    $groups[] = [
+                        'id'       => $gid,
+                        'name'     => $gName,
+                        'type'     => $gType,
+                        'members'  => $members,
+                        'fallback' => $fb,
+                    ];
+                }
+                $router['groups'] = $groups;
+            }
+
+            $groupIdByName = [];
+            $groupValidIds = [];
+            foreach ($router['groups'] ?? [] as $g) {
+                $groupValidIds[$g['id']] = true;
+                $groupIdByName[strtolower(trim($g['name']))] = $g['id'];
+            }
+
+            $resolveAnyTarget = function (string $ref) use ($tunnelValidIds, $tunnelIdByName, $groupValidIds, $groupIdByName): string {
+                $ref = trim($ref);
+                $lk = strtolower($ref);
+                if ($lk === '' || $lk === 'direct' || $lk === 'directo') {
+                    return 'direct';
+                }
+                if ($lk === 'block' || $lk === 'reject' || $lk === 'bloquear') {
+                    return 'block';
+                }
+                if (isset($groupValidIds[$ref]) || isset($tunnelValidIds[$ref])) {
+                    return $ref;
+                }
+                if (isset($groupIdByName[$lk])) {
+                    return $groupIdByName[$lk];
+                }
+                if (isset($tunnelIdByName[$lk])) {
+                    return $tunnelIdByName[$lk];
+                }
+                throw new InvalidArgumentException("Destino no encontrado en YAML: '{$ref}'");
+            };
+
+            if (array_key_exists('global-target', $doc)) {
+                $router['global_target'] = $resolveAnyTarget((string) $doc['global-target']);
+            } elseif (!isset($groupValidIds[$router['global_target'] ?? '']) && !isset($tunnelValidIds[$router['global_target'] ?? '']) && !in_array($router['global_target'] ?? '', ['direct', 'block'], true)) {
+                $router['global_target'] = 'direct';
+            }
+
+            if (array_key_exists('rules', $doc)) {
+                if (!is_array($doc['rules'])) {
+                    throw new InvalidArgumentException('rules: debe ser una lista YAML');
+                }
+                $rules = [];
+                foreach ($doc['rules'] as $ri => $rItem) {
+                    if (is_string($rItem)) {
+                        $parts = array_map('trim', explode(',', $rItem));
+                        if (count($parts) >= 3) {
+                            $clashEntry = parseClashPatternEntry($parts[0] . ',' . $parts[1]);
+                            if ($clashEntry !== null) {
+                                $tRef = $resolveAnyTarget($parts[2]);
+                                $rules[] = [
+                                    'id'         => 'rule-' . bin2hex(random_bytes(4)),
+                                    'name'       => $parts[1],
+                                    'match_type' => 'clash',
+                                    'patterns'   => [$clashEntry],
+                                    'target'     => $tRef,
+                                    'enabled'    => true,
+                                ];
+                            }
+                        }
+                        continue;
+                    }
+                    if (!is_array($rItem)) {
+                        throw new InvalidArgumentException('Regla inválida en rules[' . $ri . ']');
+                    }
+                    $rid = trim((string) ($rItem['id'] ?? ''));
+                    if ($rid === '' || !preg_match('/^[a-zA-Z0-9_-]+$/', $rid)) {
+                        $rid = 'rule-' . bin2hex(random_bytes(4));
+                    }
+                    $rName = trim((string) ($rItem['name'] ?? ''));
+                    $rEn   = array_key_exists('enabled', $rItem) ? !empty($rItem['enabled']) : true;
+                    $rMt   = strtolower(trim((string) ($rItem['match-type'] ?? $rItem['match_type'] ?? 'domain')));
+                    $rTgt  = $resolveAnyTarget((string) ($rItem['target'] ?? 'direct'));
+                    $pid   = trim((string) ($rItem['provider'] ?? ''));
+
+                    if ($pid !== '' && isset($providers[$pid])) {
+                        $rMt = 'clash';
+                        $patterns = array_values($providers[$pid]['patterns'] ?? []);
+                        if ($rName === '') {
+                            $rName = trim(($providers[$pid]['emoji'] ?? '') . ' ' . ($providers[$pid]['short_name'] ?? $pid));
+                        }
+                    } else {
+                        if (!in_array($rMt, ['domain', 'full', 'keyword', 'ip', 'clash'], true)) {
+                            throw new InvalidArgumentException("match-type inválido '{$rMt}' en regla '" . ($rName ?: $rid) . "'");
+                        }
+                        $rawPats = $rItem['patterns'] ?? [];
+                        $rawStr = is_array($rawPats) ? implode("\n", array_map('strval', $rawPats)) : (string) $rawPats;
+                        $patterns = parseRulePatterns($rawStr, $rMt);
+                        $pid = '';
+                        if ($rName === '') {
+                            $rName = $patterns[0];
+                        }
+                    }
+
+                    $entryRule = [
+                        'id'         => $rid,
+                        'name'       => $rName,
+                        'match_type' => $rMt,
+                        'patterns'   => $patterns,
+                        'target'     => $rTgt,
+                        'enabled'    => $rEn,
+                    ];
+                    if ($pid !== '') {
+                        $entryRule['provider_id'] = $pid;
+                    }
+                    $rules[] = $entryRule;
+                }
+                $router['rules'] = sortRouterRules($rules);
+            }
+
+            $router['updated_at'] = $now;
+            writeRouterConfigRaw($router);
+        }
+        $rulesCount = count($router['rules'] ?? []);
+        return $router;
+    });
+
+    $reloaded = reloadRouterIfRunning();
+    return [
+        'router'        => $updatedRouter,
+        'reloaded'      => $reloaded,
+        'servers_saved' => $serversCount,
+        'rules_saved'   => $rulesCount,
+    ];
+}
+
+function websiteCheckRouter(): array
+{
+    $router = loadRouterConfig();
+    $rt = getRouterRuntime($router);
+    $useProxy = !empty($rt['socks_open']);
+    $targets = [
+        'google'     => 'http://www.gstatic.com/generate_204',
+        'youtube'    => 'https://www.youtube.com/generate_204',
+        'github'     => 'https://github.com/robots.txt',
+        'cloudflare' => 'https://cp.cloudflare.com/',
+    ];
+    $results = [];
+    foreach ($targets as $k => $url) {
+        if ($useProxy) {
+            $res = testTunnelCurl([
+                'listen_host' => $router['listen_host'],
+                'listen_port' => $router['socks_port'],
+            ], $url);
+            $results[$k] = ['ok' => !empty($res['ok']), 'latency_ms' => $res['latency_ms'] ?? null, 'code' => $res['http_code'] ?? 0, 'via' => 'gateway'];
+        } else {
+            $ch = curl_init($url);
+            $t0 = microtime(true);
+            curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_CONNECTTIMEOUT => 4, CURLOPT_TIMEOUT => 5]);
+            curl_exec($ch);
+            $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            $err = curl_errno($ch);
+            curl_close($ch);
+            $ms = (int) round((microtime(true) - $t0) * 1000);
+            $results[$k] = ['ok' => ($err === 0 && $code >= 200 && $code < 400), 'latency_ms' => $ms, 'code' => $code, 'via' => 'direct'];
+        }
+    }
+    return ['results' => $results, 'via_gateway' => $useProxy];
+}
+
+function getGeoStatus(): array
+{
+    $out = [];
+    foreach (['geoip' => __DIR__ . '/bin/geoip.dat', 'geosite' => __DIR__ . '/bin/geosite.dat'] as $k => $path) {
+        $ex = file_exists($path);
+        $out[$k] = [
+            'exists'     => $ex,
+            'size_kb'    => $ex ? (int) round(filesize($path) / 1024) : 0,
+            'updated_at' => $ex ? date('c', (int) filemtime($path)) : '',
+        ];
+    }
+    return $out;
+}
+
+function updateGeoAssets(): array
+{
+    $urls = [
+        __DIR__ . '/bin/geoip.dat'   => 'https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat',
+        __DIR__ . '/bin/geosite.dat' => 'https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat',
+    ];
+    foreach ($urls as $dest => $url) {
+        $ch = curl_init($url);
+        $tmp = $dest . '.tmp';
+        $fp = fopen($tmp, 'wb');
+        curl_setopt_array($ch, [
+            CURLOPT_FILE           => $fp,
+            CURLOPT_FOLLOWLOCATION => true,
+            CURLOPT_CONNECTTIMEOUT => 10,
+            CURLOPT_TIMEOUT        => 45,
+            CURLOPT_USERAGENT      => 'OpenClash-PC/1.4',
+        ]);
+        $ok = curl_exec($ch);
+        $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $err = curl_error($ch);
+        curl_close($ch);
+        fclose($fp);
+        if (!$ok || $code < 200 || $code >= 300 || filesize($tmp) < 10000) {
+            @unlink($tmp);
+            throw new RuntimeException("Error descargando " . basename($dest) . ": HTTP {$code} {$err}");
+        }
+        rename($tmp, $dest);
+    }
+    return getGeoStatus();
+}
+
+function saveSubscription(array $input): array
+{
+    $id = trim((string) ($input['id'] ?? ''));
+    $name = trim((string) ($input['name'] ?? '')) ?: 'Suscripción Clash';
+    $url = trim((string) ($input['url'] ?? ''));
+    if (!preg_match('#^https?://#i', $url)) {
+        throw new InvalidArgumentException('La URL debe empezar con http:// o https://');
+    }
+    return withDbLock(function () use ($id, $name, $url) {
+        $cfg = readRouterConfigRaw();
+        $subs = $cfg['subscriptions'] ?? [];
+        $newSub = ['id' => $id ?: ('sub-' . bin2hex(random_bytes(4))), 'name' => $name, 'url' => $url, 'updated_at' => ''];
+        $found = false;
+        foreach ($subs as &$s) {
+            if ($id !== '' && ($s['id'] ?? '') === $id) {
+                $s = $newSub;
+                $found = true;
+                break;
+            }
+        }
+        unset($s);
+        if (!$found) $subs[] = $newSub;
+        $cfg['subscriptions'] = $subs;
+        writeRouterConfigRaw($cfg);
+        return $cfg;
+    });
+}
+
+function deleteSubscription(string $subId): array
+{
+    return withDbLock(function () use ($subId) {
+        $cfg = readRouterConfigRaw();
+        $cfg['subscriptions'] = array_values(array_filter($cfg['subscriptions'] ?? [], fn($s) => ($s['id'] ?? '') !== $subId));
+        writeRouterConfigRaw($cfg);
+        return $cfg;
+    });
+}
+
+function updateSubscriptionNow(string $subId): array
+{
+    $cfg = loadRouterConfig();
+    $target = null;
+    foreach ($cfg['subscriptions'] ?? [] as $s) {
+        if (($s['id'] ?? '') === $subId) {
+            $target = $s;
+            break;
+        }
+    }
+    if (!$target) throw new RuntimeException('Suscripción no encontrada');
+    $ch = curl_init($target['url']);
+    curl_setopt_array($ch, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_FOLLOWLOCATION => true,
+        CURLOPT_CONNECTTIMEOUT => 10,
+        CURLOPT_TIMEOUT        => 25,
+        CURLOPT_USERAGENT      => 'OpenClash/0.47.110 ClashMeta/1.18',
+    ]);
+    $yaml = curl_exec($ch);
+    $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $err = curl_error($ch);
+    curl_close($ch);
+    if (!is_string($yaml) || $code < 200 || $code >= 300) {
+        throw new RuntimeException("Error descargando suscripción (HTTP {$code}): {$err}");
+    }
+    $profName = preg_replace('/[^a-z0-9._-]/', '', strtolower((string) $target['name'])) ?: $subId;
+    saveRouterProfile($profName);
+    $res = importOpenClashYaml($yaml, 'full');
+    withDbLock(function () use ($subId, $profName) {
+        $fresh = readRouterConfigRaw();
+        foreach ($fresh['subscriptions'] as &$s) {
+            if (($s['id'] ?? '') === $subId) {
+                $s['updated_at'] = date('c');
+            }
+        }
+        unset($s);
+        writeRouterConfigRaw($fresh);
+    });
+    saveRouterProfile($profName);
+    $res['profile'] = $profName;
+    return $res;
+}
+
+function buildDebugSnapshot(): string
+{
+    $router = loadRouterConfig();
+    $rt = getRouterRuntime($router);
+    $tunnels = loadTunnels();
+    $out = [
+        '=== OpenClash PC Debug Report ===',
+        'Generated: ' . date('c'),
+        'OC Mod Version: ' . SOCKS_OC_MOD_VERSION,
+        'Core Version: ' . ($rt['xray_version'] ?? 'Xray'),
+        'Router Status: ' . ($rt['status'] ?? 'stopped') . ' | SOCKS: ' . $router['listen_host'] . ':' . $router['socks_port'],
+        'Tunnels Configured: ' . count($tunnels),
+        '',
+        '--- Active Router Config JSON ---',
+        json_encode($router, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
+        '',
+        '--- Generated Xray Config JSON ---',
+        json_encode(buildRouterXrayConfig($router), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
+        '',
+        '--- Router Recent Logs (tail 80) ---',
+        implode("\n", array_slice(readTunnelLogs(SOCKS_ROUTER_ID), -80)),
+    ];
+    return implode("\n", $out) . "\n";
+}
+
+function exportFullBackupBundle(): array
+{
+    return [
+        'version'     => SOCKS_OC_MOD_VERSION,
+        'exported_at' => date('c'),
+        'tunnels'     => loadTunnels(),
+        'router'      => loadRouterConfig(),
+        'profiles'    => readProfilesMap(),
+    ];
+}
+
+function restoreFullBackupBundle(array $bundle): array
+{
+    if (!isset($bundle['router']) || !is_array($bundle['router']) || !isset($bundle['tunnels']) || !is_array($bundle['tunnels'])) {
+        throw new InvalidArgumentException('Archivo de respaldo JSON inválido');
+    }
+    withDbLock(function () use ($bundle) {
+        writeDbRaw(array_values($bundle['tunnels']));
+        $def = defaultRouterConfig();
+        $router = array_merge($def, $bundle['router']);
+        writeRouterConfigRaw($router);
+        if (isset($bundle['profiles']) && is_array($bundle['profiles'])) {
+            writeGuardedJson(SOCKS_PROFILES_FILE, $bundle['profiles']);
+        }
+    });
+    $reloaded = reloadRouterIfRunning();
+    return ['router' => loadRouterConfig(), 'reloaded' => $reloaded];
 }
