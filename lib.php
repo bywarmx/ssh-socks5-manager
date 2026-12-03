@@ -8,6 +8,9 @@ if (PHP_SAPI !== 'cli' && realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === __FILE
 const SOCKS_DATA_DIR = __DIR__ . '/data';
 const SOCKS_DB_FILE  = SOCKS_DATA_DIR . '/tunnels.db.php';
 const SOCKS_AUTH_FILE = SOCKS_DATA_DIR . '/auth.db.php';
+const SOCKS_ROUTER_FILE = SOCKS_DATA_DIR . '/router.db.php';
+const SOCKS_DESKTOP_SYNC_FILE = SOCKS_DATA_DIR . '/desktop_sync.status.php';
+const SOCKS_ROUTER_ID = '__router__';
 const SOCKS_LOCK_FILE = SOCKS_DATA_DIR . '/tunnels.lock';
 const SOCKS_XRAY_BIN  = __DIR__ . '/bin/xray';
 const SOCKS_DEFAULT_PASS = '123';
@@ -58,24 +61,24 @@ function readDbRaw(): array
     return is_array($data) ? $data : [];
 }
 
-function writeDbRaw(array $tunnels): void
+function writeGuardedJson(string $file, $data): void
 {
     ensureDataDir();
-    $payload = SOCKS_PHP_GUARD . json_encode(array_values($tunnels), JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE);
-    $tmp = SOCKS_DB_FILE . '.tmp.' . getmypid();
+    $payload = SOCKS_PHP_GUARD . json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE);
+    $tmp = $file . '.tmp.' . getmypid();
     file_put_contents($tmp, $payload, LOCK_EX);
     chmod($tmp, 0660);
-    rename($tmp, SOCKS_DB_FILE);
+    rename($tmp, $file);
+}
+
+function writeDbRaw(array $tunnels): void
+{
+    writeGuardedJson(SOCKS_DB_FILE, array_values($tunnels));
 }
 
 function writeAuthConfig(array $cfg): void
 {
-    ensureDataDir();
-    $payload = SOCKS_PHP_GUARD . json_encode($cfg, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE);
-    $tmp = SOCKS_AUTH_FILE . '.tmp.' . getmypid();
-    file_put_contents($tmp, $payload, LOCK_EX);
-    chmod($tmp, 0660);
-    rename($tmp, SOCKS_AUTH_FILE);
+    writeGuardedJson(SOCKS_AUTH_FILE, $cfg);
 }
 
 function readAuthConfig(): array
@@ -206,7 +209,7 @@ function isPidAlive(?int $pid): bool
     if (!$pid || $pid <= 0) {
         return false;
     }
-    if (!posix_kill($pid, 0)) {
+    if (!posix_kill($pid, 0) && posix_get_last_error() !== 1) {
         return false;
     }
     $statFile = "/proc/$pid/stat";
@@ -614,6 +617,12 @@ function sanitizeTunnelInput(array $input, ?string $existingId = null): array
     return withDbLock(function () use (
         $existingId, $type, $name, $listenHost, $listenPort, $autoReconn, $notes, $input
     ) {
+        $router = readRouterConfigRaw();
+        if (($router['listen_host'] ?? '') === $listenHost) {
+            if ((int) ($router['socks_port'] ?? 0) === $listenPort || ((int) ($router['http_port'] ?? 0) > 0 && (int) $router['http_port'] === $listenPort)) {
+                throw new InvalidArgumentException("El puerto local {$listenHost}:{$listenPort} está reservado por el Router OpenClash");
+            }
+        }
         $tunnels = readDbRaw();
         foreach ($tunnels as $t) {
             if ($t['id'] !== $existingId && $t['listen_host'] === $listenHost && (int) $t['listen_port'] === $listenPort) {
@@ -822,11 +831,690 @@ function startTunnel(string $id): void
 function deleteTunnel(string $id): void
 {
     stopTunnel($id);
-    withDbLock(function () use ($id) {
+    $routerAffected = false;
+    withDbLock(function () use ($id, &$routerAffected) {
         $tunnels = array_filter(readDbRaw(), fn($t) => $t['id'] !== $id);
         writeDbRaw($tunnels);
+
+        $router = readRouterConfigRaw();
+        if (($router['global_target'] ?? 'direct') === $id) {
+            $router['global_target'] = 'direct';
+            $routerAffected = true;
+        }
+        foreach ($router['rules'] as &$r) {
+            if (($r['target'] ?? '') === $id) {
+                $r['target'] = 'direct';
+                $r['enabled'] = false;
+                $routerAffected = true;
+            }
+        }
+        unset($r);
+        if ($routerAffected) {
+            $router['updated_at'] = date('c');
+            writeRouterConfigRaw($router);
+        }
     });
     @unlink(logFile($id));
+    if ($routerAffected) {
+        reloadRouterIfRunning();
+    }
+}
+
+// --- OpenClash Router (Beta) ---
+
+function defaultRouterConfig(): array
+{
+    return [
+        'listen_host'       => '127.0.0.1',
+        'socks_port'        => 1070,
+        'http_port'         => 7890,
+        'global_target'     => 'direct',
+        'auto_system_proxy' => true,
+        'desired_state'     => 'stopped',
+        'rules'             => [],
+        'updated_at'        => date('c'),
+    ];
+}
+
+function readRouterConfigRaw(): array
+{
+    ensureDataDir();
+    $def = defaultRouterConfig();
+    if (!file_exists(SOCKS_ROUTER_FILE)) {
+        writeGuardedJson(SOCKS_ROUTER_FILE, $def);
+        return $def;
+    }
+    $content = @file_get_contents(SOCKS_ROUTER_FILE);
+    if ($content === false) {
+        return $def;
+    }
+    $pos = strpos($content, "\n");
+    $json = $pos !== false ? substr($content, $pos + 1) : $content;
+    $data = json_decode($json, true);
+    if (!is_array($data)) {
+        return $def;
+    }
+    $merged = array_merge($def, $data);
+    if (!is_array($merged['rules'])) {
+        $merged['rules'] = [];
+    }
+    return $merged;
+}
+
+function writeRouterConfigRaw(array $cfg): void
+{
+    writeGuardedJson(SOCKS_ROUTER_FILE, $cfg);
+}
+
+function loadRouterConfig(): array
+{
+    return withDbLock(fn() => readRouterConfigRaw());
+}
+
+function validateRouterTarget(string $target, array $tunnels): string
+{
+    $target = trim($target);
+    if ($target === '' || $target === 'direct' || $target === 'block') {
+        return $target === '' ? 'direct' : $target;
+    }
+    foreach ($tunnels as $t) {
+        if ($t['id'] === $target) {
+            return $target;
+        }
+    }
+    throw new InvalidArgumentException('Servidor destino no encontrado');
+}
+
+function parseRulePatterns(string $raw, string $matchType): array
+{
+    $tokens = preg_split('/[\r\n,;]+/', $raw) ?: [];
+    $out = [];
+    foreach ($tokens as $tok) {
+        $tok = trim($tok);
+        if ($tok === '') {
+            continue;
+        }
+        if ($matchType === 'ip') {
+            $parts = explode('/', $tok, 2);
+            $ip = trim($parts[0]);
+            if (!filter_var($ip, FILTER_VALIDATE_IP)) {
+                throw new InvalidArgumentException("IP/CIDR inválido: {$tok}");
+            }
+            if (isset($parts[1])) {
+                $prefix = trim($parts[1]);
+                $maxPrefix = str_contains($ip, ':') ? 128 : 32;
+                if (!ctype_digit($prefix) || (int) $prefix < 0 || (int) $prefix > $maxPrefix) {
+                    throw new InvalidArgumentException("Máscara CIDR inválida: {$tok}");
+                }
+                $out[] = "{$ip}/{$prefix}";
+            } else {
+                $out[] = $ip;
+            }
+            continue;
+        }
+
+        if ($matchType === 'keyword') {
+            $kw = strtolower($tok);
+            if (preg_match('/[\r\n\0]/', $kw)) {
+                throw new InvalidArgumentException("Patrón inválido: {$tok}");
+            }
+            $out[] = $kw;
+            continue;
+        }
+
+        if (preg_match('#^https?://#i', $tok)) {
+            $parsedHost = parse_url($tok, PHP_URL_HOST);
+            if ($parsedHost) {
+                $tok = $parsedHost;
+            }
+        }
+        $tok = strtolower(trim($tok));
+        $tok = ltrim($tok, '*.');
+        $tok = preg_replace('/:\d+$/', '', $tok);
+        if ($tok === '' || preg_match('/[^a-z0-9._-]/', $tok)) {
+            throw new InvalidArgumentException("Dominio inválido: {$tok}");
+        }
+        $out[] = $tok;
+    }
+    $out = array_values(array_unique($out));
+    if (!$out) {
+        throw new InvalidArgumentException('Debes indicar al menos un sitio, dominio o IP');
+    }
+    return $out;
+}
+
+function saveRouterSettings(array $input): array
+{
+    $listenHost = trim((string) ($input['listen_host'] ?? '127.0.0.1'));
+    $socksPort  = (int) ($input['socks_port'] ?? 1070);
+    $httpPort   = (int) ($input['http_port'] ?? 7890);
+    $global     = trim((string) ($input['global_target'] ?? 'direct'));
+    $hasAutoSys = array_key_exists('auto_system_proxy', $input);
+    $autoSys    = !empty($input['auto_system_proxy']);
+
+    if ($listenHost === '' || !filter_var($listenHost, FILTER_VALIDATE_IP)) {
+        throw new InvalidArgumentException('IP de escucha del Router inválida');
+    }
+    if ($socksPort < 1024 || $socksPort > 65535) {
+        throw new InvalidArgumentException('Puerto SOCKS5 del Router inválido (1024-65535)');
+    }
+    if ($httpPort !== 0 && ($httpPort < 1024 || $httpPort > 65535)) {
+        throw new InvalidArgumentException('Puerto HTTP del Router inválido (0 para desactivar, o 1024-65535)');
+    }
+    if ($httpPort === $socksPort) {
+        throw new InvalidArgumentException('El puerto HTTP y SOCKS5 del Router no pueden ser iguales');
+    }
+
+    return withDbLock(function () use ($listenHost, $socksPort, $httpPort, $global, $hasAutoSys, $autoSys) {
+        $tunnels = readDbRaw();
+        $global = validateRouterTarget($global, $tunnels);
+        foreach ($tunnels as $t) {
+            if ($t['listen_host'] === $listenHost) {
+                $tp = (int) $t['listen_port'];
+                if ($tp === $socksPort || ($httpPort > 0 && $tp === $httpPort)) {
+                    throw new InvalidArgumentException("El puerto {$listenHost}:{$tp} ya está en uso por el servidor '{$t['name']}'");
+                }
+            }
+        }
+        $cfg = readRouterConfigRaw();
+        $cfg['listen_host']   = $listenHost;
+        $cfg['socks_port']    = $socksPort;
+        $cfg['http_port']     = $httpPort;
+        $cfg['global_target'] = $global;
+        if ($hasAutoSys) {
+            $cfg['auto_system_proxy'] = $autoSys;
+        }
+        $cfg['updated_at']    = date('c');
+        writeRouterConfigRaw($cfg);
+        return $cfg;
+    });
+}
+
+function saveRouterRule(array $input): array
+{
+    $id        = trim((string) ($input['id'] ?? ''));
+    $name      = trim((string) ($input['name'] ?? ''));
+    $matchType = strtolower(trim((string) ($input['match_type'] ?? 'domain')));
+    $enabled   = array_key_exists('enabled', $input) ? !empty($input['enabled']) : true;
+    $target    = trim((string) ($input['target'] ?? 'direct'));
+    $rawPat    = is_array($input['patterns'] ?? null)
+        ? implode("\n", $input['patterns'])
+        : (string) ($input['patterns'] ?? '');
+
+    if (!in_array($matchType, ['domain', 'full', 'keyword', 'ip'], true)) {
+        throw new InvalidArgumentException('Tipo de regla inválido');
+    }
+    $patterns = parseRulePatterns($rawPat, $matchType);
+    if ($name === '') {
+        $name = $patterns[0] . (count($patterns) > 1 ? ' (+' . (count($patterns) - 1) . ')' : '');
+    }
+
+    return withDbLock(function () use ($id, $name, $matchType, $enabled, $target, $patterns) {
+        $tunnels = readDbRaw();
+        $target = validateRouterTarget($target, $tunnels);
+        $cfg = readRouterConfigRaw();
+
+        if ($id !== '') {
+            $found = false;
+            foreach ($cfg['rules'] as &$r) {
+                if ($r['id'] === $id) {
+                    $r['name']       = $name;
+                    $r['match_type'] = $matchType;
+                    $r['patterns']   = $patterns;
+                    $r['target']     = $target;
+                    $r['enabled']    = $enabled;
+                    $found = true;
+                    break;
+                }
+            }
+            unset($r);
+            if (!$found) {
+                throw new RuntimeException('Regla no encontrada');
+            }
+        } else {
+            $cfg['rules'][] = [
+                'id'         => 'rule-' . bin2hex(random_bytes(4)),
+                'name'       => $name,
+                'match_type' => $matchType,
+                'patterns'   => $patterns,
+                'target'     => $target,
+                'enabled'    => $enabled,
+            ];
+        }
+
+        $cfg['updated_at'] = date('c');
+        writeRouterConfigRaw($cfg);
+        return $cfg;
+    });
+}
+
+function toggleRouterRule(string $ruleId, bool $enabled): array
+{
+    return withDbLock(function () use ($ruleId, $enabled) {
+        $cfg = readRouterConfigRaw();
+        $found = false;
+        foreach ($cfg['rules'] as &$r) {
+            if ($r['id'] === $ruleId) {
+                $r['enabled'] = $enabled;
+                $found = true;
+                break;
+            }
+        }
+        unset($r);
+        if (!$found) {
+            throw new RuntimeException('Regla no encontrada');
+        }
+        $cfg['updated_at'] = date('c');
+        writeRouterConfigRaw($cfg);
+        return $cfg;
+    });
+}
+
+function moveRouterRule(string $ruleId, string $dir): array
+{
+    return withDbLock(function () use ($ruleId, $dir) {
+        $cfg = readRouterConfigRaw();
+        $rules = array_values($cfg['rules']);
+        $idx = null;
+        foreach ($rules as $i => $r) {
+            if ($r['id'] === $ruleId) {
+                $idx = $i;
+                break;
+            }
+        }
+        if ($idx === null) {
+            throw new RuntimeException('Regla no encontrada');
+        }
+        $swap = $dir === 'up' ? $idx - 1 : $idx + 1;
+        if ($swap >= 0 && $swap < count($rules)) {
+            $tmp = $rules[$idx];
+            $rules[$idx] = $rules[$swap];
+            $rules[$swap] = $tmp;
+            $cfg['rules'] = $rules;
+            $cfg['updated_at'] = date('c');
+            writeRouterConfigRaw($cfg);
+        }
+        return $cfg;
+    });
+}
+
+function deleteRouterRule(string $ruleId): array
+{
+    return withDbLock(function () use ($ruleId) {
+        $cfg = readRouterConfigRaw();
+        $cfg['rules'] = array_values(array_filter($cfg['rules'], fn($r) => $r['id'] !== $ruleId));
+        $cfg['updated_at'] = date('c');
+        writeRouterConfigRaw($cfg);
+        return $cfg;
+    });
+}
+
+function routerOutboundTag(string $target, array $tunnelsById): string
+{
+    if ($target === 'direct' || $target === 'block') {
+        return $target;
+    }
+    if (isset($tunnelsById[$target])) {
+        return 'tun_' . preg_replace('/[^a-zA-Z0-9_-]/', '', $target);
+    }
+    return 'direct';
+}
+
+function buildRouterXrayConfig(array $router): array
+{
+    $tunnels = loadTunnels();
+    $tunnelsById = [];
+    foreach ($tunnels as $t) {
+        $tunnelsById[$t['id']] = $t;
+    }
+
+    $globalTarget = (string) ($router['global_target'] ?? 'direct');
+    $globalTag = routerOutboundTag($globalTarget, $tunnelsById);
+
+    $usedTunnelIds = [];
+    if (isset($tunnelsById[$globalTarget])) {
+        $usedTunnelIds[$globalTarget] = true;
+    }
+
+    $xrayRules = [];
+    foreach ($router['rules'] ?? [] as $r) {
+        if (empty($r['enabled'])) {
+            continue;
+        }
+        $patterns = $r['patterns'] ?? [];
+        if (!$patterns) {
+            continue;
+        }
+        $target = (string) ($r['target'] ?? 'direct');
+        if (isset($tunnelsById[$target])) {
+            $usedTunnelIds[$target] = true;
+        }
+        $tag = routerOutboundTag($target, $tunnelsById);
+        $mt = $r['match_type'] ?? 'domain';
+
+        if ($mt === 'ip') {
+            $xrayRules[] = [
+                'type'        => 'field',
+                'ip'          => array_values($patterns),
+                'outboundTag' => $tag,
+            ];
+        } else {
+            $prefix = match ($mt) {
+                'full'    => 'full:',
+                'keyword' => 'keyword:',
+                default   => 'domain:',
+            };
+            $domains = array_map(fn($p) => $prefix . $p, $patterns);
+            $xrayRules[] = [
+                'type'        => 'field',
+                'domain'      => array_values($domains),
+                'outboundTag' => $tag,
+            ];
+        }
+    }
+
+    // Regla Global (catch-all) para todos los demás sitios
+    $xrayRules[] = [
+        'type'        => 'field',
+        'network'     => 'tcp,udp',
+        'outboundTag' => $globalTag,
+    ];
+
+    $outboundsMap = [];
+    foreach (array_keys($usedTunnelIds) as $tid) {
+        $t = $tunnelsById[$tid];
+        $tag = routerOutboundTag($tid, $tunnelsById);
+        $outboundsMap[$tag] = [
+            'tag'      => $tag,
+            'protocol' => 'socks',
+            'settings' => [
+                'servers' => [[
+                    'address' => $t['listen_host'],
+                    'port'    => (int) $t['listen_port'],
+                ]],
+            ],
+        ];
+    }
+    $outboundsMap['direct'] = ['tag' => 'direct', 'protocol' => 'freedom'];
+    $outboundsMap['block']  = ['tag' => 'block', 'protocol' => 'blackhole'];
+
+    // Colocar el outbound Global primero como predeterminado de Xray
+    $orderedOutbounds = [];
+    if (isset($outboundsMap[$globalTag])) {
+        $orderedOutbounds[] = $outboundsMap[$globalTag];
+        unset($outboundsMap[$globalTag]);
+    }
+    foreach ($outboundsMap as $ob) {
+        $orderedOutbounds[] = $ob;
+    }
+
+    $inbounds = [[
+        'listen'   => $router['listen_host'],
+        'port'     => (int) $router['socks_port'],
+        'protocol' => 'socks',
+        'settings' => ['udp' => true],
+    ]];
+    if ((int) ($router['http_port'] ?? 0) > 0) {
+        $inbounds[] = [
+            'listen'   => $router['listen_host'],
+            'port'     => (int) $router['http_port'],
+            'protocol' => 'http',
+        ];
+    }
+
+    return [
+        'log'      => ['loglevel' => 'warning'],
+        'inbounds' => $inbounds,
+        'outbounds' => $orderedOutbounds,
+        'routing'  => [
+            'domainStrategy' => 'AsIs',
+            'rules'          => $xrayRules,
+        ],
+    ];
+}
+
+function ipInCidr(string $ip, string $cidr): bool
+{
+    if (!str_contains($cidr, '/')) {
+        return $ip === $cidr;
+    }
+    [$net, $mask] = explode('/', $cidr, 2);
+    $ipBin = @inet_pton($ip);
+    $netBin = @inet_pton($net);
+    if ($ipBin === false || $netBin === false || strlen($ipBin) !== strlen($netBin)) {
+        return false;
+    }
+    $bits = (int) $mask;
+    $bytes = intdiv($bits, 8);
+    $rem = $bits % 8;
+    if ($bytes > 0 && substr($ipBin, 0, $bytes) !== substr($netBin, 0, $bytes)) {
+        return false;
+    }
+    if ($rem > 0) {
+        $maskByte = (0xFF << (8 - $rem)) & 0xFF;
+        if ((ord($ipBin[$bytes]) & $maskByte) !== (ord($netBin[$bytes]) & $maskByte)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+function matchRouterRule(array $router, string $url): array
+{
+    $host = strtolower(trim((string) parse_url($url, PHP_URL_HOST), '[]'));
+    $isIp = filter_var($host, FILTER_VALIDATE_IP) !== false;
+
+    foreach ($router['rules'] ?? [] as $r) {
+        if (empty($r['enabled'])) {
+            continue;
+        }
+        $mt = $r['match_type'] ?? 'domain';
+        foreach ($r['patterns'] ?? [] as $pat) {
+            $hit = false;
+            if ($mt === 'ip') {
+                $hit = $isIp && ipInCidr($host, $pat);
+            } elseif (!$isIp && $host !== '') {
+                if ($mt === 'full') {
+                    $hit = ($host === $pat);
+                } elseif ($mt === 'keyword') {
+                    $hit = str_contains($host, $pat);
+                } else {
+                    $hit = ($host === $pat || str_ends_with($host, '.' . $pat));
+                }
+            }
+            if ($hit) {
+                return [
+                    'matched'    => true,
+                    'rule_id'    => $r['id'],
+                    'rule_name'  => $r['name'],
+                    'pattern'    => $pat,
+                    'match_type' => $mt,
+                    'target'     => $r['target'],
+                ];
+            }
+        }
+    }
+
+    return [
+        'matched'    => false,
+        'rule_id'    => null,
+        'rule_name'  => 'Regla Global',
+        'pattern'    => '*',
+        'match_type' => 'global',
+        'target'     => $router['global_target'] ?? 'direct',
+    ];
+}
+
+function setRouterDesiredState(string $state): void
+{
+    withDbLock(function () use ($state) {
+        $cfg = readRouterConfigRaw();
+        $cfg['desired_state'] = $state;
+        $cfg['updated_at']    = date('c');
+        writeRouterConfigRaw($cfg);
+    });
+}
+
+function getRouterRuntime(?array $router = null): array
+{
+    $router = $router ?? loadRouterConfig();
+    $runnerPid   = readPidFile(runnerPidFile(SOCKS_ROUTER_ID));
+    $procPid     = readPidFile(sshPidFile(SOCKS_ROUTER_ID));
+    $runnerAlive = isPidAlive($runnerPid);
+    $procAlive   = isPidAlive($procPid);
+    $socksOpen   = isPortListening($router['listen_host'], (int) $router['socks_port']);
+    $httpPort    = (int) ($router['http_port'] ?? 0);
+    $httpOpen    = $httpPort > 0 ? isPortListening($router['listen_host'], $httpPort) : false;
+
+    if ($runnerAlive && $procAlive && $socksOpen) {
+        $status = 'running';
+    } elseif ($runnerAlive && ($router['desired_state'] ?? '') === 'running') {
+        $status = 'connecting';
+    } else {
+        $status = 'stopped';
+    }
+
+    $uptime = null;
+    if ($status === 'running' && file_exists(sshPidFile(SOCKS_ROUTER_ID))) {
+        $uptime = formatUptime(max(0, time() - (int) filemtime(sshPidFile(SOCKS_ROUTER_ID))));
+    }
+
+    $logs = readTunnelLogs(SOCKS_ROUTER_ID);
+    $lastLog = $logs ? end($logs) : null;
+
+    return [
+        'status'     => $status,
+        'runner_pid' => $runnerAlive ? $runnerPid : null,
+        'proc_pid'   => $procAlive ? $procPid : null,
+        'socks_open' => $socksOpen,
+        'http_open'  => $httpOpen,
+        'uptime'     => $uptime,
+        'last_log'   => $lastLog,
+    ];
+}
+
+function getDesktopSyncRuntime(): array
+{
+    if (!file_exists(SOCKS_DESKTOP_SYNC_FILE)) {
+        return ['alive' => false, 'mode' => 'unknown', 'socks' => null];
+    }
+    $raw = @file_get_contents(SOCKS_DESKTOP_SYNC_FILE);
+    if ($raw === false) {
+        return ['alive' => false, 'mode' => 'unknown', 'socks' => null];
+    }
+    $pos = strpos($raw, "\n");
+    $json = $pos !== false ? substr($raw, $pos + 1) : $raw;
+    $data = json_decode($json, true);
+    if (!is_array($data)) {
+        return ['alive' => false, 'mode' => 'unknown', 'socks' => null];
+    }
+    $pid = isset($data['pid']) ? (int) $data['pid'] : null;
+    $ts  = isset($data['ts']) ? (int) $data['ts'] : 0;
+    $alive = isPidAlive($pid) && (time() - $ts) <= 15;
+    return [
+        'alive' => $alive,
+        'pid'   => $alive ? $pid : null,
+        'mode'  => (string) ($data['mode'] ?? 'none'),
+        'socks' => $data['socks'] ?? null,
+    ];
+}
+
+function stopRouter(): void
+{
+    setRouterDesiredState('stopped');
+    $procPid   = readPidFile(sshPidFile(SOCKS_ROUTER_ID));
+    $runnerPid = readPidFile(runnerPidFile(SOCKS_ROUTER_ID));
+
+    killPidTree($procPid);
+    killPidTree($runnerPid);
+
+    clearPidFile(sshPidFile(SOCKS_ROUTER_ID));
+    clearPidFile(runnerPidFile(SOCKS_ROUTER_ID));
+    appendTunnelLog(SOCKS_ROUTER_ID, 'OpenClash Router detenido.');
+}
+
+function startRouter(): void
+{
+    if (!is_executable(SOCKS_XRAY_BIN)) {
+        throw new RuntimeException('Binario Xray no encontrado en bin/xray (necesario para OpenClash Router)');
+    }
+    $router = loadRouterConfig();
+    stopRouter();
+
+    $ports = [(int) $router['socks_port']];
+    if ((int) ($router['http_port'] ?? 0) > 0) {
+        $ports[] = (int) $router['http_port'];
+    }
+    $freeDeadline = microtime(true) + 1.5;
+    while (microtime(true) < $freeDeadline) {
+        $busy = false;
+        foreach ($ports as $p) {
+            if (isPortListening($router['listen_host'], $p)) {
+                $busy = true;
+                break;
+            }
+        }
+        if (!$busy) {
+            break;
+        }
+        usleep(100_000);
+    }
+    foreach ($ports as $p) {
+        if (isPortListening($router['listen_host'], $p)) {
+            throw new RuntimeException("El puerto {$router['listen_host']}:{$p} ya está ocupado por otro proceso");
+        }
+    }
+
+    setRouterDesiredState('running');
+    appendTunnelLog(SOCKS_ROUTER_ID, "Iniciando OpenClash Router en {$router['listen_host']}:{$router['socks_port']}" . ((int) ($router['http_port'] ?? 0) > 0 ? " (HTTP :{$router['http_port']})" : '') . '...');
+
+    $phpBin = PHP_SAPI === 'cli' ? PHP_BINARY : '/usr/bin/php';
+    $runner = __DIR__ . '/runner.php';
+    $cmd = sprintf(
+        'setsid nohup %s %s %s >/dev/null 2>&1 < /dev/null &',
+        escapeshellarg($phpBin),
+        escapeshellarg($runner),
+        escapeshellarg(SOCKS_ROUTER_ID)
+    );
+    exec($cmd);
+
+    $deadline = microtime(true) + 2.5;
+    while (microtime(true) < $deadline) {
+        if (isPortListening($router['listen_host'], (int) $router['socks_port'])) {
+            break;
+        }
+        usleep(120_000);
+    }
+}
+
+function reloadRouterIfRunning(): bool
+{
+    $router = loadRouterConfig();
+    if (($router['desired_state'] ?? '') === 'running' || isPidAlive(readPidFile(runnerPidFile(SOCKS_ROUTER_ID)))) {
+        startRouter();
+        return true;
+    }
+    return false;
+}
+
+function testRouterCurl(string $url): array
+{
+    if (!filter_var($url, FILTER_VALIDATE_URL)) {
+        throw new InvalidArgumentException('URL de prueba inválida');
+    }
+    $router = loadRouterConfig();
+    $rt = getRouterRuntime($router);
+    if (!$rt['socks_open']) {
+        throw new RuntimeException("El Gateway OpenClash ({$router['listen_host']}:{$router['socks_port']}) no está escuchando. Inicia el Router primero.");
+    }
+
+    $match = matchRouterRule($router, $url);
+    $res = testTunnelCurl([
+        'listen_host' => $router['listen_host'],
+        'listen_port' => $router['socks_port'],
+    ], $url);
+    $res['match'] = $match;
+    return $res;
 }
 
 function testTunnelCurl(array $t, string $url): array

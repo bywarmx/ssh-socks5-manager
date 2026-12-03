@@ -31,6 +31,8 @@ if (function_exists('pcntl_async_signals')) {
     pcntl_signal(SIGINT, $handler);
 }
 
+$isRouter = ($id === SOCKS_ROUTER_ID);
+
 try {
     while (!$shouldQuit) {
         $currentOwner = readPidFile(runnerPidFile($id));
@@ -38,20 +40,23 @@ try {
             break;
         }
 
-        $tunnel = findTunnel($id);
+        $tunnel = $isRouter ? loadRouterConfig() : findTunnel($id);
         if (!$tunnel || ($tunnel['desired_state'] ?? '') !== 'running') {
             break;
         }
 
-        $type = $tunnel['type'] ?? 'ssh';
-        $logPrefix = $type === 'xray' ? 'XRAY: ' : 'SSH: ';
+        $type = $isRouter ? 'router' : ($tunnel['type'] ?? 'ssh');
+        $listenHost = $tunnel['listen_host'];
+        $listenPort = (int) ($isRouter ? $tunnel['socks_port'] : $tunnel['listen_port']);
+        $logPrefix = $isRouter ? 'ROUTER: ' : ($type === 'xray' ? 'XRAY: ' : 'SSH: ');
 
-        if ($type === 'xray') {
+        if ($type === 'xray' || $type === 'router') {
             try {
-                $xrayConfig = json_encode(buildXrayConfig($tunnel), JSON_UNESCAPED_SLASHES);
+                $rawCfg = $isRouter ? buildRouterXrayConfig($tunnel) : buildXrayConfig($tunnel);
+                $xrayConfig = json_encode($rawCfg, JSON_UNESCAPED_SLASHES);
             } catch (Throwable $e) {
                 appendTunnelLog($id, 'Error config Xray: ' . $e->getMessage());
-                setDesiredState($id, 'stopped');
+                $isRouter ? setRouterDesiredState('stopped') : setDesiredState($id, 'stopped');
                 break;
             }
             $cmd = [SOCKS_XRAY_BIN, 'run', '-c', 'stdin:'];
@@ -112,7 +117,7 @@ try {
 
         while (!$shouldQuit) {
             $owner = readPidFile(runnerPidFile($id));
-            $latest = findTunnel($id);
+            $latest = $isRouter ? loadRouterConfig() : findTunnel($id);
             if ($owner !== $myPid || !$latest || ($latest['desired_state'] ?? '') !== 'running') {
                 $shouldQuit = true;
                 killPidTree($activePid);
@@ -135,9 +140,14 @@ try {
                 }
             }
 
-            if (!$announcedReady && isPortListening($tunnel['listen_host'], (int) $tunnel['listen_port'])) {
+            if (!$announcedReady && isPortListening($listenHost, $listenPort)) {
                 $announcedReady = true;
-                appendTunnelLog($id, "Túnel SOCKS5 activo en {$tunnel['listen_host']}:{$tunnel['listen_port']}");
+                appendTunnelLog(
+                    $id,
+                    $isRouter
+                        ? "OpenClash Router activo en socks5://{$listenHost}:{$listenPort}"
+                        : "Túnel SOCKS5 activo en {$listenHost}:{$listenPort}"
+                );
             }
 
             $st = proc_get_status($proc);
@@ -179,12 +189,12 @@ try {
             break;
         }
 
-        $latest = findTunnel($id);
+        $latest = $isRouter ? loadRouterConfig() : findTunnel($id);
         if (!$latest || ($latest['desired_state'] ?? '') !== 'running') {
             break;
         }
 
-        if (empty($latest['auto_reconnect'])) {
+        if (!$isRouter && empty($latest['auto_reconnect'])) {
             appendTunnelLog($id, "Conexión cerrada (código {$finalCode}). Auto-reconexión desactivada.");
             setDesiredState($id, 'stopped');
             break;
@@ -192,7 +202,7 @@ try {
 
         appendTunnelLog($id, "Conexión caída (código {$finalCode}). Reintentando en 3s...");
         for ($i = 0; $i < 15; $i++) {
-            $latest = findTunnel($id);
+            $latest = $isRouter ? loadRouterConfig() : findTunnel($id);
             if ($shouldQuit || !$latest || ($latest['desired_state'] ?? '') !== 'running' || readPidFile(runnerPidFile($id)) !== $myPid) {
                 $shouldQuit = true;
                 break;

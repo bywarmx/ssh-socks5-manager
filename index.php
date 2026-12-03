@@ -63,7 +63,10 @@ if (isset($_GET['api'])) {
                 $t['runtime'] = $rt;
                 $out[] = $t;
             }
-            echo json_encode(['ok' => true, 'tunnels' => $out]);
+            $router = loadRouterConfig();
+            $router['runtime'] = getRouterRuntime($router);
+            $router['desktop_sync'] = getDesktopSyncRuntime();
+            echo json_encode(['ok' => true, 'tunnels' => $out, 'router' => $router]);
             exit;
         }
 
@@ -98,6 +101,12 @@ if (isset($_GET['api'])) {
                 }
                 if ($needsRestart) {
                     startTunnel($saved['id']);
+                }
+                if (
+                    $prev['listen_host'] !== $saved['listen_host'] ||
+                    (int) $prev['listen_port'] !== (int) $saved['listen_port']
+                ) {
+                    reloadRouterIfRunning();
                 }
             }
             echo json_encode(['ok' => true, 'tunnel' => $saved, 'restarted' => $needsRestart]);
@@ -146,10 +155,87 @@ if (isset($_GET['api'])) {
 
         if ($api === 'logs') {
             $id = (string) ($_GET['id'] ?? '');
-            if ($id === '' || !findTunnel($id)) {
+            if ($id === '' || ($id !== SOCKS_ROUTER_ID && !findTunnel($id))) {
                 throw new RuntimeException('Túnel no encontrado');
             }
             echo json_encode(['ok' => true, 'lines' => readTunnelLogs($id)]);
+            exit;
+        }
+
+        if ($api === 'router_action' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+            $input = json_decode(file_get_contents('php://input'), true) ?: $_POST;
+            $act = (string) ($input['action'] ?? '');
+            if ($act === 'start') {
+                startRouter();
+            } elseif ($act === 'stop') {
+                stopRouter();
+            } elseif ($act === 'restart') {
+                stopRouter();
+                startRouter();
+            } else {
+                throw new InvalidArgumentException('Acción no válida');
+            }
+            echo json_encode(['ok' => true]);
+            exit;
+        }
+
+        if ($api === 'router_save' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+            $input = json_decode(file_get_contents('php://input'), true) ?: $_POST;
+            $prev = loadRouterConfig();
+            $cfg = saveRouterSettings($input);
+            $xrayChanged = (
+                $prev['listen_host'] !== $cfg['listen_host'] ||
+                (int) $prev['socks_port'] !== (int) $cfg['socks_port'] ||
+                (int) $prev['http_port'] !== (int) $cfg['http_port'] ||
+                $prev['global_target'] !== $cfg['global_target']
+            );
+            $reloaded = $xrayChanged ? reloadRouterIfRunning() : false;
+            echo json_encode(['ok' => true, 'router' => $cfg, 'reloaded' => $reloaded]);
+            exit;
+        }
+
+        if ($api === 'router_rule_save' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+            $input = json_decode(file_get_contents('php://input'), true) ?: $_POST;
+            $cfg = saveRouterRule($input);
+            $reloaded = reloadRouterIfRunning();
+            echo json_encode(['ok' => true, 'router' => $cfg, 'reloaded' => $reloaded]);
+            exit;
+        }
+
+        if ($api === 'router_rule_toggle' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+            $input = json_decode(file_get_contents('php://input'), true) ?: $_POST;
+            $ruleId = (string) ($input['id'] ?? '');
+            $enabled = !empty($input['enabled']);
+            $cfg = toggleRouterRule($ruleId, $enabled);
+            $reloaded = reloadRouterIfRunning();
+            echo json_encode(['ok' => true, 'router' => $cfg, 'reloaded' => $reloaded]);
+            exit;
+        }
+
+        if ($api === 'router_rule_move' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+            $input = json_decode(file_get_contents('php://input'), true) ?: $_POST;
+            $ruleId = (string) ($input['id'] ?? '');
+            $dir = (string) ($input['dir'] ?? 'up');
+            $cfg = moveRouterRule($ruleId, $dir);
+            $reloaded = reloadRouterIfRunning();
+            echo json_encode(['ok' => true, 'router' => $cfg, 'reloaded' => $reloaded]);
+            exit;
+        }
+
+        if ($api === 'router_rule_delete' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+            $input = json_decode(file_get_contents('php://input'), true) ?: $_POST;
+            $ruleId = (string) ($input['id'] ?? '');
+            $cfg = deleteRouterRule($ruleId);
+            $reloaded = reloadRouterIfRunning();
+            echo json_encode(['ok' => true, 'router' => $cfg, 'reloaded' => $reloaded]);
+            exit;
+        }
+
+        if ($api === 'router_test' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+            $input = json_decode(file_get_contents('php://input'), true) ?: $_POST;
+            $url = trim((string) ($input['url'] ?? 'https://api.ipify.org?format=json'));
+            $res = testRouterCurl($url);
+            echo json_encode(['ok' => true, 'result' => $res]);
             exit;
         }
 
@@ -403,7 +489,79 @@ if (isset($_GET['api'])) {
     color: #fca5a5; font-size: 0.8rem;
   }
   .login-hint { margin-top: 12px; font-size: 0.76rem; color: var(--muted); text-align: center; }
+  select {
+    width: 100%; background: #090d16; border: 1px solid var(--border);
+    color: var(--text); border-radius: 8px; padding: 8px 10px;
+    font-size: 0.85rem; outline: none; transition: border-color .14s;
+  }
+  select:focus { border-color: var(--accent); }
+  .view-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    margin-bottom: 18px;
+  }
+  .beta-pill {
+    font-size: 0.62rem; font-weight: 700; letter-spacing: .06em; text-transform: uppercase;
+    padding: 1px 6px; border-radius: 999px;
+    background: rgba(245, 158, 11, 0.14); border: 1px solid rgba(245, 158, 11, 0.4); color: #fbbf24;
+  }
+  .oc-card {
+    background: var(--surface); backdrop-filter: blur(8px);
+    border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 16px 18px; margin-bottom: 14px;
+  }
+  .oc-hdr {
+    display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;
+  }
+  .oc-sub { font-size: 0.78rem; color: var(--muted); margin-top: 4px; }
+  .global-row {
+    display: grid; grid-template-columns: 1fr minmax(230px, 320px); gap: 14px; align-items: center;
+  }
+  .rule-card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 13px 16px; display: flex; flex-wrap: wrap; gap: 12px;
+    align-items: center; justify-content: space-between;
+    transition: border-color .15s ease, opacity .15s ease;
+  }
+  .rule-card:hover { border-color: var(--border-strong); }
+  .rule-card.disabled { opacity: 0.56; }
+  .rule-left { display: flex; align-items: flex-start; gap: 12px; flex: 1; min-width: 240px; }
+  .rule-title { font-size: 0.92rem; font-weight: 600; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .rule-patterns { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px; }
+  .pat-chip {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.72rem; padding: 2px 7px; border-radius: 5px;
+    background: #090d16; border: 1px solid var(--border); color: var(--subtle);
+  }
+  .target-pill {
+    font-size: 0.74rem; font-weight: 600; padding: 2px 8px; border-radius: 6px;
+    background: rgba(34, 197, 94, 0.1); border: 1px solid rgba(34, 197, 94, 0.3); color: #86efac;
+  }
+  .target-pill.warn {
+    background: rgba(245, 158, 11, 0.12); border-color: rgba(245, 158, 11, 0.35); color: #fcd34d;
+  }
+  .target-pill.direct {
+    background: rgba(148, 163, 184, 0.12); border-color: var(--border); color: var(--subtle);
+  }
+  .target-pill.block {
+    background: rgba(239, 68, 68, 0.12); border-color: rgba(239, 68, 68, 0.35); color: #fca5a5;
+  }
+  .switch {
+    position: relative; display: inline-block; width: 38px; height: 22px; flex-shrink: 0; margin-top: 2px;
+  }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .slider {
+    position: absolute; cursor: pointer; inset: 0;
+    background: #1e293b; border: 1px solid var(--border-strong);
+    transition: .18s; border-radius: 999px;
+  }
+  .slider:before {
+    position: absolute; content: ""; height: 14px; width: 14px; left: 3px; top: 3px;
+    background: #94a3b8; transition: .18s; border-radius: 50%;
+  }
+  .switch input:checked + .slider { background: rgba(56, 189, 248, 0.25); border-color: var(--accent); }
+  .switch input:checked + .slider:before { transform: translateX(16px); background: var(--accent); }
   @media (max-width: 640px) {
+    .global-row { grid-template-columns: 1fr; }
     .form-grid { grid-template-columns: 1fr; }
     .tunnel-top { flex-direction: column; align-items: stretch; }
     .actions { justify-content: flex-start; padding-left: 16px; }
@@ -488,11 +646,56 @@ async function doLogin(ev) {
       <button class="btn btn-icon" onclick="doLogout()" title="Cerrar sesión">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
       </button>
-      <button class="btn btn-primary btn-sm" onclick="openFormModal()">+ Nuevo</button>
+      <button class="btn btn-primary btn-sm" onclick="openFormModal()">+ Nuevo Server</button>
     </div>
   </div>
 
-  <div class="grid" id="tunnel-list"></div>
+  <div class="view-bar">
+    <div class="seg-tabs" style="margin-bottom:0;">
+      <button type="button" class="seg-tab active" id="vtab-servers" onclick="switchView('servers')">Servidores (<span id="tab-srv-count">0</span>)</button>
+      <button type="button" class="seg-tab" id="vtab-openclash" onclick="switchView('openclash')" style="display:inline-flex;align-items:center;gap:7px;">
+        <span class="dot dot-stopped" id="oc-tab-dot"></span>
+        <span>OpenClash · Reglas</span>
+        <span class="beta-pill">Beta</span>
+      </button>
+    </div>
+    <span class="summary-pill" id="oc-mini-pill" style="display:none;">
+      <span>Gateway:</span>
+      <button class="uri-chip" id="oc-mini-chip" onclick="copyRaw(this.dataset.uri)" data-uri=""></button>
+    </span>
+  </div>
+
+  <div id="view-servers">
+    <div class="grid" id="tunnel-list"></div>
+  </div>
+
+  <div id="view-openclash" style="display:none;">
+    <div class="oc-card" id="oc-gateway-card"></div>
+
+    <div class="oc-card">
+      <div class="global-row">
+        <div>
+          <div class="tunnel-name">
+            <span>Regla Global (demás sitios)</span>
+            <span class="proto-tag">Fallback</span>
+          </div>
+          <div class="oc-sub">Todo sitio o IP que no coincida con ninguna regla activa saldrá globalmente por este destino.</div>
+        </div>
+        <div>
+          <select id="oc-global-select" onchange="saveGlobalTarget()"></select>
+        </div>
+      </div>
+    </div>
+
+    <div style="display:flex; align-items:center; justify-content:space-between; margin: 18px 0 10px; gap:10px; flex-wrap:wrap;">
+      <div class="title-wrap">
+        <span style="font-size:0.95rem; font-weight:600;">Reglas por sitio (con Switch)</span>
+        <span class="summary-pill">Se evalúan de arriba hacia abajo</span>
+      </div>
+      <button class="btn btn-primary btn-sm" onclick="openRuleModal()">+ Nueva Regla</button>
+    </div>
+    <div class="grid" id="oc-rules-list"></div>
+  </div>
 </div>
 
 <!-- Modal Crear/Editar -->
@@ -664,10 +867,94 @@ async function doLogin(ev) {
   </div>
 </div>
 
+<!-- Modal Regla OpenClash -->
+<div class="backdrop" id="rule-modal">
+  <div class="modal">
+    <div class="modal-hdr">
+      <h2 id="rule-modal-title">Nueva Regla de Enrutamiento</h2>
+      <button class="close-btn" onclick="closeModal('rule-modal')">&times;</button>
+    </div>
+    <form id="rule-form" onsubmit="saveRuleForm(event)">
+      <input type="hidden" id="r-id">
+      <div class="form-grid">
+        <div class="full">
+          <label>Nombre de la regla</label>
+          <input type="text" id="r-name" placeholder="Ej. Streaming / YouTube / Bancos">
+        </div>
+        <div>
+          <label>Tipo de coincidencia *</label>
+          <select id="r-match-type">
+            <option value="domain">Dominio + subdominios</option>
+            <option value="full">Dominio exacto</option>
+            <option value="keyword">Palabra clave en dominio</option>
+            <option value="ip">IP o CIDR</option>
+          </select>
+        </div>
+        <div>
+          <label>Servidor destino *</label>
+          <select id="r-target"></select>
+        </div>
+        <div class="full">
+          <label>Sitios / dominios / IPs (separados por coma o línea) *</label>
+          <textarea id="r-patterns" rows="3" required placeholder="youtube.com, youtu.be, googlevideo.com"></textarea>
+          <div class="preset-row">
+            <span class="preset" onclick="addRulePreset('youtube.com, youtu.be, googlevideo.com', 'YouTube')">+ YouTube</span>
+            <span class="preset" onclick="addRulePreset('netflix.com, nflxvideo.net, nflximg.net', 'Netflix')">+ Netflix</span>
+            <span class="preset" onclick="addRulePreset('api.ipify.org, ifconfig.me, ipinfo.io', 'Test IP')">+ Test IP</span>
+            <span class="preset" onclick="addRulePreset('tiktok.com, tiktokcdn.com, musical.ly', 'TikTok')">+ TikTok</span>
+          </div>
+        </div>
+        <div class="full">
+          <div class="check-row">
+            <input type="checkbox" id="r-enabled" checked>
+            <label for="r-enabled">Activar regla inmediatamente (Switch ON)</label>
+          </div>
+        </div>
+      </div>
+      <div class="modal-ftr">
+        <button type="button" class="btn" onclick="closeModal('rule-modal')">Cancelar</button>
+        <button type="submit" class="btn btn-primary" id="save-rule-btn">Guardar Regla</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- Modal Puertos Router OpenClash -->
+<div class="backdrop" id="router-ports-modal">
+  <div class="modal" style="max-width:420px;">
+    <div class="modal-hdr">
+      <h2>Puertos del Gateway OpenClash</h2>
+      <button class="close-btn" onclick="closeModal('router-ports-modal')">&times;</button>
+    </div>
+    <form id="router-ports-form" onsubmit="saveRouterPorts(event)">
+      <div class="form-grid">
+        <div class="full">
+          <label>IP de escucha *</label>
+          <input type="text" id="rp-host" required value="127.0.0.1">
+        </div>
+        <div>
+          <label>Puerto SOCKS5 *</label>
+          <input type="number" id="rp-socks" required min="1024" max="65535" value="1070">
+        </div>
+        <div>
+          <label>Puerto HTTP (0 = desactivar)</label>
+          <input type="number" id="rp-http" required min="0" max="65535" value="7890">
+        </div>
+      </div>
+      <div class="modal-ftr">
+        <button type="button" class="btn" onclick="closeModal('router-ports-modal')">Cancelar</button>
+        <button type="submit" class="btn btn-primary" id="save-rp-btn">Guardar Puertos</button>
+      </div>
+    </form>
+  </div>
+</div>
+
 <div class="toast" id="toast"></div>
 
 <script>
 let tunnelsCache = [];
+let routerCache = null;
+let currentView = localStorage.getItem('socks_mgr_view') || 'servers';
 
 function toast(msg) {
   const el = document.getElementById('toast');
@@ -698,10 +985,176 @@ async function refreshList() {
   try {
     const data = await api('list');
     tunnelsCache = data.tunnels;
+    routerCache = data.router || null;
     renderTunnels(data.tunnels);
+    if (routerCache) {
+      renderOpenClash(routerCache);
+    }
   } catch (e) {
     toast('Error: ' + e.message);
   }
+}
+
+function switchView(view) {
+  currentView = view === 'openclash' ? 'openclash' : 'servers';
+  localStorage.setItem('socks_mgr_view', currentView);
+  document.getElementById('vtab-servers').classList.toggle('active', currentView === 'servers');
+  document.getElementById('vtab-openclash').classList.toggle('active', currentView === 'openclash');
+  document.getElementById('view-servers').style.display = currentView === 'servers' ? 'block' : 'none';
+  document.getElementById('view-openclash').style.display = currentView === 'openclash' ? 'block' : 'none';
+}
+
+function targetInfo(target) {
+  if (target === 'direct') return {label: 'Directo (sin proxy)', cls: 'direct', active: true};
+  if (target === 'block')  return {label: 'Bloquear tráfico', cls: 'block', active: true};
+  const t = tunnelsCache.find(x => x.id === target);
+  if (!t) return {label: 'Server eliminado', cls: 'warn', active: false};
+  const isUp = t.runtime && t.runtime.status === 'running';
+  return {
+    label: t.name + (isUp ? '' : ' (detenido)'),
+    cls: isUp ? '' : 'warn',
+    active: isUp,
+  };
+}
+
+function buildTargetOptionsHtml(selectedValue) {
+  const opts = [
+    `<option value="direct"${selectedValue === 'direct' ? ' selected' : ''}>Directo (sin proxy)</option>`,
+    `<option value="block"${selectedValue === 'block' ? ' selected' : ''}>Bloquear tráfico</option>`,
+  ];
+  for (const t of tunnelsCache) {
+    const st = t.runtime && t.runtime.status === 'running' ? '●' : '○';
+    const sel = selectedValue === t.id ? ' selected' : '';
+    opts.push(`<option value="${esc(t.id)}"${sel}>${st} ${esc(t.name)} (:${t.listen_port})</option>`);
+  }
+  return opts.join('');
+}
+
+function renderOpenClash(r) {
+  const rt = r.runtime || {};
+  const ds = r.desktop_sync || {};
+  const st = rt.status || 'stopped';
+  const dotCls = st === 'running' ? 'dot-running' : (st === 'connecting' ? 'dot-connecting' : 'dot-stopped');
+  const stLabel = st === 'running' ? 'Activo' : (st === 'connecting' ? 'Iniciando...' : 'Detenido');
+  const isBusy = st !== 'stopped';
+  const socksUri = `socks5://${r.listen_host}:${r.socks_port}`;
+  const httpPort = parseInt(r.http_port || 0, 10);
+  const httpUri = httpPort > 0 ? `http://${r.listen_host}:${httpPort}` : '';
+  const autoSys = r.auto_system_proxy !== false;
+  const dsText = ds.alive
+    ? (ds.mode === 'manual' ? `Sistema sincronizado (${ds.socks || socksUri})` : 'Sistema en directo (none)')
+    : 'Daemon Desktop Sync inactivo';
+  const dsCls = ds.alive && ds.mode === 'manual' ? 'target-pill' : (ds.alive ? 'target-pill direct' : 'target-pill warn');
+
+  const tabDot = document.getElementById('oc-tab-dot');
+  tabDot.className = 'dot ' + dotCls;
+  const miniPill = document.getElementById('oc-mini-pill');
+  const miniChip = document.getElementById('oc-mini-chip');
+  if (st === 'running') {
+    miniPill.style.display = 'inline-flex';
+    miniChip.textContent = socksUri;
+    miniChip.dataset.uri = socksUri;
+  } else {
+    miniPill.style.display = 'none';
+  }
+
+  document.getElementById('oc-gateway-card').innerHTML = `
+    <div class="oc-hdr">
+      <div>
+        <div class="tunnel-name">
+          <span class="dot ${dotCls}" title="${stLabel}"></span>
+          <span>OpenClash Gateway</span>
+          <span class="beta-pill">Beta</span>
+          <button class="uri-chip" onclick="copyRaw('${esc(socksUri)}')" title="Copiar ${esc(socksUri)}">
+            <span>${esc(socksUri)}</span>
+          </button>
+          ${httpUri ? `<button class="uri-chip" onclick="copyRaw('${esc(httpUri)}')" title="Copiar ${esc(httpUri)}"><span>${esc(httpUri)}</span></button>` : ''}
+          ${rt.uptime ? `<span class="uptime-tag">${esc(rt.uptime)}</span>` : ''}
+        </div>
+        <div class="oc-sub">
+          Estado: <b>${stLabel}</b>
+          ${rt.proc_pid ? `<span class="sep"> · </span>PID <span class="mono">${rt.proc_pid}</span>` : ''}
+          <span class="sep"> · </span><span>${(r.rules || []).filter(x => x.enabled).length}/${(r.rules || []).length} reglas activas</span>
+        </div>
+      </div>
+      <div class="actions">
+        ${isBusy
+          ? `<button class="btn btn-sm btn-toggle-stop" onclick="doRouterAction('stop')">Detener</button>
+             <button class="btn btn-icon" onclick="doRouterAction('restart')" title="Reiniciar Gateway">
+               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+             </button>`
+          : `<button class="btn btn-sm btn-toggle-start" onclick="doRouterAction('start')">Iniciar Gateway</button>`
+        }
+        <button class="btn btn-icon" onclick="openTestModal('__router__')" ${rt.socks_open ? '' : 'disabled'} title="Probar regla + cURL">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+        </button>
+        <button class="btn btn-icon" onclick="openRouterPortsModal()" title="Configurar puertos">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+        </button>
+        <button class="btn btn-icon" onclick="openLogsModal('__router__')" title="Logs del Gateway">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+        </button>
+      </div>
+    </div>
+    <div style="margin-top:12px; padding-top:10px; border-top:1px solid rgba(39,53,73,.6); display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">
+      <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+        <label class="switch" style="margin-top:0;">
+          <input type="checkbox" ${autoSys ? 'checked' : ''} onchange="saveAutoSystemProxy(this.checked)">
+          <span class="slider"></span>
+        </label>
+        <span style="font-size:0.8rem; color:var(--subtle);">Auto-aplicar proxy al navegador/sistema al iniciar</span>
+      </div>
+      <span class="${dsCls}">${esc(dsText)}</span>
+    </div>
+    ${rt.last_log ? `<div class="last-log mono" style="padding-left:0;">${esc(rt.last_log)}</div>` : ''}
+  `;
+
+  const gSel = document.getElementById('oc-global-select');
+  if (document.activeElement !== gSel) {
+    gSel.innerHTML = buildTargetOptionsHtml(r.global_target || 'direct');
+  }
+
+  const rulesWrap = document.getElementById('oc-rules-list');
+  const rules = r.rules || [];
+  if (!rules.length) {
+    rulesWrap.innerHTML = `<div class="empty">Sin reglas específicas todavía. Pulsa <b>+ Nueva Regla</b> para enviar sitios concretos por un servidor en especial; el resto usará la <b>Regla Global</b>.</div>`;
+    return;
+  }
+
+  const mtLabels = {domain: 'DOMINIO', full: 'EXACTO', keyword: 'KEYWORD', ip: 'IP/CIDR'};
+  rulesWrap.innerHTML = rules.map((rule, idx) => {
+    const ti = targetInfo(rule.target);
+    const mt = mtLabels[rule.match_type] || 'DOMINIO';
+    const pats = (rule.patterns || []).map(p => `<span class="pat-chip">${esc(p)}</span>`).join('');
+    return `
+      <div class="rule-card ${rule.enabled ? '' : 'disabled'}">
+        <div class="rule-left">
+          <label class="switch" title="${rule.enabled ? 'Regla activa' : 'Regla apagada'}">
+            <input type="checkbox" ${rule.enabled ? 'checked' : ''} onchange="toggleRule('${esc(rule.id)}', this.checked)">
+            <span class="slider"></span>
+          </label>
+          <div style="min-width:0; flex:1;">
+            <div class="rule-title">
+              <span>${esc(rule.name)}</span>
+              <span class="proto-tag">${esc(mt)}</span>
+              <span class="target-pill ${ti.cls}">→ ${esc(ti.label)}</span>
+            </div>
+            <div class="rule-patterns">${pats}</div>
+          </div>
+        </div>
+        <div class="actions">
+          <button class="btn btn-icon" onclick="moveRule('${esc(rule.id)}','up')" ${idx === 0 ? 'disabled' : ''} title="Subir prioridad">↑</button>
+          <button class="btn btn-icon" onclick="moveRule('${esc(rule.id)}','down')" ${idx === rules.length - 1 ? 'disabled' : ''} title="Bajar prioridad">↓</button>
+          <button class="btn btn-icon" onclick="openRuleModal('${esc(rule.id)}')" title="Editar regla">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+          </button>
+          <button class="btn btn-icon danger" onclick="deleteRule('${esc(rule.id)}','${esc(rule.name)}')" title="Eliminar regla">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
+          </button>
+        </div>
+      </div>
+    `;
+  }).join('');
 }
 
 function renderTunnels(list) {
@@ -709,6 +1162,7 @@ function renderTunnels(list) {
   const running = list.filter(t => t.runtime.status === 'running').length;
   const stopped = list.filter(t => t.runtime.status === 'stopped').length;
   document.getElementById('stat-total').textContent = list.length;
+  document.getElementById('tab-srv-count').textContent = list.length;
   document.getElementById('stat-running').textContent = running;
   document.getElementById('stat-stopped').textContent = stopped;
 
@@ -971,16 +1425,21 @@ async function runTest() {
   btn.disabled = true;
   btn.textContent = 'Probando...';
   try {
-    const data = await api('test', {
+    const endpoint = id === '__router__' ? 'router_test' : 'test';
+    const data = await api(endpoint, {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({id, url})
     });
     const r = data.result;
     document.getElementById('test-output').style.display = 'block';
+    const matchBadge = r.match
+      ? `<span class="uri-chip" style="cursor:default; color:#fbbf24; border-color:rgba(245,158,11,.35); background:rgba(245,158,11,.1)">${esc(r.match.rule_name)} → ${esc(targetInfo(r.match.target).label)}</span>`
+      : '';
     document.getElementById('test-badges').innerHTML = `
       <span class="uri-chip" style="cursor:default"><span class="dot ${r.ok ? 'dot-running' : 'dot-stopped'}"></span>HTTP ${r.http_code}</span>
       <span class="uri-chip" style="cursor:default">${r.latency_ms} ms</span>
+      ${matchBadge}
       ${r.error ? `<span class="uri-chip" style="cursor:default; color:#f87171">${esc(r.error)}</span>` : ''}
     `;
     document.getElementById('test-body').textContent = r.body || '(sin respuesta)';
@@ -1046,6 +1505,201 @@ function copyText(elId) {
   copyRaw(document.getElementById(elId).textContent, 'Copiado al portapapeles');
 }
 
+async function doRouterAction(action) {
+  try {
+    toast('Aplicando "' + action + '" al Gateway...');
+    await api('router_action', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({action})
+    });
+    await refreshList();
+  } catch (e) {
+    toast('Error: ' + e.message);
+  }
+}
+
+async function saveGlobalTarget() {
+  if (!routerCache) return;
+  const target = document.getElementById('oc-global-select').value;
+  try {
+    const res = await api('router_save', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        listen_host: routerCache.listen_host,
+        socks_port: routerCache.socks_port,
+        http_port: routerCache.http_port,
+        global_target: target,
+        auto_system_proxy: routerCache.auto_system_proxy !== false,
+      })
+    });
+    toast(res.reloaded ? 'Regla Global aplicada y recargada' : 'Regla Global guardada');
+    await refreshList();
+  } catch (e) {
+    toast('Error: ' + e.message);
+    await refreshList();
+  }
+}
+
+async function saveAutoSystemProxy(enabled) {
+  if (!routerCache) return;
+  try {
+    await api('router_save', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        listen_host: routerCache.listen_host,
+        socks_port: routerCache.socks_port,
+        http_port: routerCache.http_port,
+        global_target: routerCache.global_target || 'direct',
+        auto_system_proxy: !!enabled,
+      })
+    });
+    toast(enabled ? 'Auto-proxy del sistema activado' : 'Auto-proxy del sistema desactivado');
+    await refreshList();
+  } catch (e) {
+    toast('Error: ' + e.message);
+    await refreshList();
+  }
+}
+
+function openRouterPortsModal() {
+  if (!routerCache) return;
+  document.getElementById('rp-host').value = routerCache.listen_host || '127.0.0.1';
+  document.getElementById('rp-socks').value = routerCache.socks_port || 1070;
+  document.getElementById('rp-http').value = routerCache.http_port ?? 7890;
+  openModal('router-ports-modal');
+}
+
+async function saveRouterPorts(ev) {
+  ev.preventDefault();
+  if (!routerCache) return;
+  const btn = document.getElementById('save-rp-btn');
+  btn.disabled = true;
+  try {
+    const res = await api('router_save', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        listen_host: document.getElementById('rp-host').value,
+        socks_port: parseInt(document.getElementById('rp-socks').value, 10),
+        http_port: parseInt(document.getElementById('rp-http').value, 10),
+        global_target: routerCache.global_target || 'direct',
+        auto_system_proxy: routerCache.auto_system_proxy !== false,
+      })
+    });
+    closeModal('router-ports-modal');
+    toast(res.reloaded ? 'Puertos actualizados y Gateway recargado' : 'Puertos guardados');
+    await refreshList();
+  } catch (e) {
+    toast('Error: ' + e.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function openRuleModal(ruleId = '') {
+  document.getElementById('rule-form').reset();
+  document.getElementById('r-id').value = ruleId;
+  const sel = document.getElementById('r-target');
+  if (ruleId && routerCache) {
+    const r = (routerCache.rules || []).find(x => x.id === ruleId);
+    if (!r) return;
+    document.getElementById('rule-modal-title').textContent = 'Editar Regla: ' + r.name;
+    document.getElementById('r-name').value = r.name || '';
+    document.getElementById('r-match-type').value = r.match_type || 'domain';
+    document.getElementById('r-patterns').value = (r.patterns || []).join(', ');
+    document.getElementById('r-enabled').checked = !!r.enabled;
+    sel.innerHTML = buildTargetOptionsHtml(r.target || 'direct');
+  } else {
+    document.getElementById('rule-modal-title').textContent = 'Nueva Regla de Enrutamiento';
+    document.getElementById('r-match-type').value = 'domain';
+    document.getElementById('r-enabled').checked = true;
+    const defaultTun = tunnelsCache.length ? tunnelsCache[0].id : 'direct';
+    sel.innerHTML = buildTargetOptionsHtml(defaultTun);
+  }
+  openModal('rule-modal');
+}
+
+function addRulePreset(patterns, name) {
+  const pEl = document.getElementById('r-patterns');
+  const nEl = document.getElementById('r-name');
+  pEl.value = pEl.value.trim() ? pEl.value.trim() + ', ' + patterns : patterns;
+  if (!nEl.value.trim()) nEl.value = name;
+}
+
+async function saveRuleForm(ev) {
+  ev.preventDefault();
+  const btn = document.getElementById('save-rule-btn');
+  btn.disabled = true;
+  try {
+    const res = await api('router_rule_save', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        id: document.getElementById('r-id').value,
+        name: document.getElementById('r-name').value,
+        match_type: document.getElementById('r-match-type').value,
+        patterns: document.getElementById('r-patterns').value,
+        target: document.getElementById('r-target').value,
+        enabled: document.getElementById('r-enabled').checked,
+      })
+    });
+    closeModal('rule-modal');
+    toast(res.reloaded ? 'Regla guardada y Gateway recargado' : 'Regla guardada');
+    await refreshList();
+  } catch (e) {
+    toast('Error: ' + e.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function toggleRule(id, enabled) {
+  try {
+    const res = await api('router_rule_toggle', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({id, enabled})
+    });
+    toast(enabled ? 'Regla activada' : 'Regla desactivada');
+    await refreshList();
+  } catch (e) {
+    toast('Error: ' + e.message);
+    await refreshList();
+  }
+}
+
+async function moveRule(id, dir) {
+  try {
+    await api('router_rule_move', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({id, dir})
+    });
+    await refreshList();
+  } catch (e) {
+    toast('Error: ' + e.message);
+  }
+}
+
+async function deleteRule(id, name) {
+  if (!confirm(`¿Eliminar la regla "${name}"?`)) return;
+  try {
+    await api('router_rule_delete', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({id})
+    });
+    toast('Regla eliminada');
+    await refreshList();
+  } catch (e) {
+    toast('Error: ' + e.message);
+  }
+}
+
+switchView(currentView);
 refreshList();
 setInterval(refreshList, 3000);
 </script>

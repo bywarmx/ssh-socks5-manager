@@ -5,6 +5,11 @@ Panel web ligero en **PHP puro** (sin frameworks ni dependencias externas) para 
 ## Características
 
 - **SSH y Xray en un solo panel:** soporta túneles `SSH (-D)` y enlaces `vless://`, `trojan://` o `vmess://` (TCP, WebSocket, gRPC, HTTPUpgrade, xHTTP, TLS y Reality).
+- **Modo OpenClash · Reglas (Beta):**
+  - Gateway unificado sobre `bin/xray` (`socks5://127.0.0.1:1070` y `http://127.0.0.1:7890` configurables) sin bloquear los puertos individuales de cada servidor.
+  - **Reglas por sitio con Switch ON/OFF y prioridad (`↑`/`↓`):** enruta dominios, subdominios, palabras clave o IPs/CIDR hacia un servidor específico, `Directo` o `Bloquear`.
+  - **Regla Global (Fallback):** todo el tráfico que no coincida con ninguna regla activa sale globalmente por el destino seleccionado.
+  - **Auto-proxy de escritorio (`desktop-proxy-sync.php`):** sincroniza opcionalmente el proxy del sistema GNOME (`gsettings`) al iniciar/detener el Gateway para aplicarlo automáticamente al navegador.
 - **Múltiples túneles simultáneos:** cada túnel escucha en su propio puerto local (`127.0.0.1:1080`, `127.0.0.1:1081`, etc.) con validación automática anti-colisiones.
 - **Watchdog persistente (`runner.php`):** cada túnel corre como demonio independiente en segundo plano con reconexión automática (`ServerAliveInterval=15`, reintento cada 3s si cae la sesión).
 - **Sin `sudo` requerido:** el usuario del servidor web (`www-data`, `nginx`, `apache`) administra los procesos directamente mediante `proc_open` + `sshpass -e` / `bin/xray`.
@@ -21,7 +26,7 @@ Panel web ligero en **PHP puro** (sin frameworks ni dependencias externas) para 
 - Linux con **PHP >= 8.1** (`php-cli`, `php-fpm` o `mod_php`, extensiones `curl`, `posix`, opcional `pcntl`)
 - `openssh-client` (`/usr/bin/ssh`)
 - `sshpass` (`/usr/bin/sshpass`)
-- *(Opcional, para túneles VLESS / Trojan / VMess)* binario `xray` en `bin/xray` con permisos de ejecución
+- *(Opcional, para túneles VLESS / Trojan / VMess y modo OpenClash Gateway)* binario `xray` en `bin/xray` con permisos de ejecución
 - Nginx o Apache
 
 En Debian/Ubuntu:
@@ -82,13 +87,14 @@ Consulta más ejemplos (incluyendo rotación multi-puerto) en [`examples/curl-pr
 
 ```text
 ssh-socks5-manager/
-├── index.php               # Interfaz web + login + API JSON
-├── lib.php                 # Lógica de perfiles SSH/Xray, auth, procesos, cURL test y exportadores
-├── runner.php              # Watchdog CLI por túnel (auto-reconexión SSH/Xray)
+├── index.php               # Interfaz web + login + OpenClash UI + API JSON
+├── lib.php                 # Lógica de perfiles SSH/Xray, OpenClash Router, auth y exportadores
+├── runner.php              # Watchdog CLI por túnel y del Gateway OpenClash
+├── desktop-proxy-sync.php  # Sincronizador opcional de proxy GNOME/navegador (systemd --user)
 ├── bin/
 │   └── index.php           # Guardia HTTP 403 (colocar aquí el binario ejecutable xray)
 ├── data/
-│   └── index.php           # Guardia HTTP 403 (aquí se generan DB, auth, PIDs y logs en runtime)
+│   └── index.php           # Guardia HTTP 403 (aquí se generan DB, router, auth, PIDs y logs)
 ├── examples/
 │   └── curl-proxy.php      # Ejemplos de uso con PHP cURL
 ├── .gitignore
@@ -111,6 +117,13 @@ Todos los endpoints (excepto `login` y `logout`) requieren sesión iniciada (dev
 | `POST` | `?api=test` | Prueba una URL vía `php-curl` usando el SOCKS5 del túnel indicado. |
 | `GET` | `?api=logs&id=...` | Devuelve las últimas líneas del log del túnel. |
 | `GET` | `?api=export&id=...` | Genera el snippet PHP cURL y la unidad `systemd` del túnel. |
+| `POST` | `?api=router_action` | Inicia, detiene o reinicia el Gateway OpenClash (`start`, `stop`, `restart`). |
+| `POST` | `?api=router_save` | Guarda puertos, Regla Global y opción `auto_system_proxy` del Gateway. |
+| `POST` | `?api=router_rule_save` | Crea o edita una regla de enrutamiento por dominio/keyword/IP. |
+| `POST` | `?api=router_rule_toggle` | Activa o apaga el switch de una regla y recarga el Gateway si está activo. |
+| `POST` | `?api=router_rule_move` | Sube o baja la prioridad (`up`/`down`) de una regla. |
+| `POST` | `?api=router_rule_delete` | Elimina una regla del Gateway OpenClash. |
+| `POST` | `?api=router_test` | Prueba una URL vía el Gateway OpenClash y muestra qué regla coincidió. |
 
 ## Licencia
 
