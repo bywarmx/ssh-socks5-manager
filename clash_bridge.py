@@ -44,12 +44,23 @@ def php_helper(code_args, detached=False):
     wrapped = f'require "{BASE_DIR}/lib.php"; try {{ {code_args} }} catch (Throwable $e) {{ if (function_exists("appendTunnelLog")) appendTunnelLog(SOCKS_ROUTER_ID, "Bridge error: " . $e->getMessage()); fwrite(STDERR, $e->getMessage() . "\\n"); exit(1); }}'
     cmd = ["php", "-r", wrapped]
     if detached:
-        subprocess.Popen(cmd, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # Double-fork via setsid subshell so the background PHP worker is reparented to init (PPID=1)
+        b64_w = base64.b64encode(wrapped.encode("utf-8")).decode("ascii")
+        subprocess.run(
+            ["/bin/sh", "-c", f'nohup php -r \'eval(base64_decode("{b64_w}"));\' >/dev/null 2>&1 < /dev/null &'],
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
         return ""
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
     if res.returncode != 0:
         raise RuntimeError(res.stderr.strip() or res.stdout.strip() or "PHP error")
     return res.stdout.strip()
+
+
+async def php_helper_async(code_args):
+    return await asyncio.to_thread(php_helper, code_args, False)
 
 
 def target_label(target, tunnels_by_id, groups_by_id):
@@ -580,14 +591,14 @@ async def handle_client(reader, writer):
                 test_url = (qs.get("url") or ["http://www.gstatic.com/generate_204"])[0]
                 b64u = base64.b64encode(test_url.encode()).decode()
                 b64id = base64.b64encode(tun["id"].encode()).decode()
-                res_json = php_helper(f'$t=findTunnel(base64_decode("{b64id}")); $r=testTunnelCurl($t, base64_decode("{b64u}")); echo json_encode($r);')
+                res_json = await php_helper_async(f'$t=findTunnel(base64_decode("{b64id}")); $r=testTunnelCurl($t, base64_decode("{b64u}")); echo json_encode($r);')
                 r = json.loads(res_json)
                 if r.get("ok"):
                     await send_http(writer, 200, {"delay": int(r.get("latency_ms") or 1)})
                 else:
                     await send_http(writer, 504, {"message": r.get("error") or "Timeout"})
         elif path.startswith("/group/") and path.endswith("/delay"):
-            res_json = php_helper("echo json_encode(pingAllTunnelsLatency());")
+            res_json = await php_helper_async("echo json_encode(pingAllTunnelsLatency());")
             pings = json.loads(res_json) if res_json else {}
             tunnels = read_guarded_json(TUNNELS_DB, []) or []
             delays = {}
@@ -637,7 +648,7 @@ async def handle_client(reader, writer):
             await send_http(writer, 200, build_rules_payload())
         elif path == "/connections":
             if method == "DELETE":
-                php_helper("closeRouterConnections();")
+                await php_helper_async("closeRouterConnections();")
                 await send_http(writer, 204, b"")
             else:
                 await send_http(writer, 200, build_connections_payload())

@@ -1008,7 +1008,8 @@ function killPidTree(?int $pid): void
     }
     $children = [];
     @exec('pgrep -P ' . (int) $pid . ' 2>/dev/null', $children);
-    $allPids = array_unique(array_filter(array_map('intval', array_merge([$pid], $children)), fn($p) => $p > 0));
+    $selfPid = function_exists('getmypid') ? (int) getmypid() : 0;
+    $allPids = array_unique(array_filter(array_map('intval', array_merge([$pid], $children)), fn($p) => $p > 0 && $p !== $selfPid));
 
     $sigTerm = defined('SIGTERM') ? SIGTERM : 15;
     $sigKill = defined('SIGKILL') ? SIGKILL : 9;
@@ -2581,7 +2582,7 @@ function ensureClashBridgeRunning(?array $router = null): bool
     return isPortListening($host, $cnPort);
 }
 
-function stopRouter(): void
+function stopRouter(bool $keepBridge = false): void
 {
     setRouterDesiredState('stopped');
     $procPid   = readPidFile(sshPidFile(SOCKS_ROUTER_ID));
@@ -2589,7 +2590,9 @@ function stopRouter(): void
 
     killPidTree($procPid);
     killPidTree($runnerPid);
-    stopClashBridge();
+    if (!$keepBridge) {
+        stopClashBridge();
+    }
 
     clearPidFile(sshPidFile(SOCKS_ROUTER_ID));
     clearPidFile(runnerPidFile(SOCKS_ROUTER_ID));
@@ -2602,7 +2605,7 @@ function startRouter(): void
         throw new RuntimeException('Binario Xray no encontrado en bin/xray (necesario para OpenClash Router)');
     }
     $router = loadRouterConfig();
-    stopRouter();
+    stopRouter(true);
 
     $ports = [(int) $router['socks_port']];
     if ((int) ($router['http_port'] ?? 0) > 0) {
