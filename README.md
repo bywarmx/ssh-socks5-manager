@@ -146,9 +146,11 @@ Pega el JSON completo en el campo **URI o JSON Xray** (el panel conserva el `out
 }
 ```
 
-#### 6. Campos manuales en **Editor YAML (`Servers (proxies)`)** — todos los protocolos
+### Ejemplos manuales uno a uno en YAML (`Servers (proxies)`)
 
-En **Editar Servers YAML** (o en suscripciones `.yaml`) puedes definir cualquiera de los protocolos de forma manual sin usar `uri:`:
+En **Editar Servers YAML** (o en suscripciones `.yaml`) puedes definir cualquier protocolo de forma manual sin usar `uri:`. Copia solo el protocolo que necesites bajo `proxies:`:
+
+#### SSH (`type: ssh`)
 
 ```yaml
 proxies:
@@ -161,7 +163,12 @@ proxies:
     listen-host: 127.0.0.1
     listen-port: 1080
     auto-reconnect: true
+```
 
+#### VLESS Reality (`type: vless`)
+
+```yaml
+proxies:
   - name: "VLESS Reality Manual"
     type: vless
     server: 198.51.100.1
@@ -177,7 +184,12 @@ proxies:
       short-id: 01ab
     listen-host: 127.0.0.1
     listen-port: 1081
+```
 
+#### Trojan WebSocket + TLS (`type: trojan`)
+
+```yaml
+proxies:
   - name: "Trojan WS TLS Manual"
     type: trojan
     server: 198.51.100.2
@@ -192,7 +204,12 @@ proxies:
         Host: cdn.ejemplo.com
     listen-host: 127.0.0.1
     listen-port: 1082
+```
 
+#### VMess WebSocket + TLS (`type: vmess`)
+
+```yaml
+proxies:
   - name: "VMess WS TLS Manual"
     type: vmess
     server: 198.51.100.3
@@ -208,7 +225,12 @@ proxies:
         Host: cdn.ejemplo.com
     listen-host: 127.0.0.1
     listen-port: 1083
+```
 
+#### Shadowsocks (`type: ss`)
+
+```yaml
+proxies:
   - name: "Shadowsocks Manual"
     type: ss
     server: 198.51.100.4
@@ -217,7 +239,12 @@ proxies:
     password: tu-password-ss
     listen-host: 127.0.0.1
     listen-port: 1084
+```
 
+#### SOCKS5 upstream (`type: socks5`)
+
+```yaml
+proxies:
   - name: "SOCKS5 Upstream Manual"
     type: socks5
     server: 198.51.100.5
@@ -226,7 +253,12 @@ proxies:
     password: clave
     listen-host: 127.0.0.1
     listen-port: 1085
+```
 
+#### HTTP upstream TLS (`type: http`)
+
+```yaml
+proxies:
   - name: "HTTP Upstream TLS Manual"
     type: http
     server: 198.51.100.6
