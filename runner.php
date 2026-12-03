@@ -50,10 +50,32 @@ try {
         $listenPort = (int) ($isRouter ? $tunnel['socks_port'] : $tunnel['listen_port']);
         $logPrefix = $isRouter ? 'ROUTER: ' : ($type === 'xray' ? 'XRAY: ' : 'SSH: ');
 
+        $pinnedSha = null;
+        $pinHost   = '';
+        $pinPort   = 443;
+        $pinSni    = '';
+        $lastPinCheck = time();
+        $certRotated  = false;
+
         if ($type === 'xray' || $type === 'router') {
             try {
                 $rawCfg = $isRouter ? buildRouterXrayConfig($tunnel) : buildXrayConfig($tunnel);
                 $xrayConfig = json_encode($rawCfg, JSON_UNESCAPED_SLASHES);
+                if (!$isRouter) {
+                    $parsedPin = parseXrayUri((string) ($tunnel['uri'] ?? ''));
+                    if (
+                        $parsedPin['security'] === 'tls' &&
+                        !empty($parsedPin['insecure']) &&
+                        $parsedPin['pcs'] === '' &&
+                        $parsedPin['vcn'] === '' &&
+                        !empty($rawCfg['outbounds'][0]['streamSettings']['tlsSettings']['pinnedPeerCertSha256'])
+                    ) {
+                        $pinnedSha = (string) $rawCfg['outbounds'][0]['streamSettings']['tlsSettings']['pinnedPeerCertSha256'];
+                        $pinHost   = (string) $parsedPin['host'];
+                        $pinPort   = (int) $parsedPin['port'];
+                        $pinSni    = $parsedPin['sni'] !== '' ? (string) $parsedPin['sni'] : $pinHost;
+                    }
+                }
             } catch (Throwable $e) {
                 appendTunnelLog($id, 'Error config Xray: ' . $e->getMessage());
                 $isRouter ? setRouterDesiredState('stopped') : setDesiredState($id, 'stopped');
@@ -156,6 +178,17 @@ try {
                 break;
             }
 
+            if ($pinnedSha !== null && (time() - $lastPinCheck) >= 45) {
+                $lastPinCheck = time();
+                $liveSha = fetchPeerCertSha256($pinHost, $pinPort, $pinSni);
+                if ($liveSha !== null && $liveSha !== $pinnedSha) {
+                    appendTunnelLog($id, 'Certificado TLS remoto rotado, recargando Xray...');
+                    $certRotated = true;
+                    killPidTree($activePid);
+                    break;
+                }
+            }
+
             usleep(250_000);
         }
 
@@ -192,6 +225,11 @@ try {
         $latest = $isRouter ? loadRouterConfig() : findTunnel($id);
         if (!$latest || ($latest['desired_state'] ?? '') !== 'running') {
             break;
+        }
+
+        if ($certRotated) {
+            usleep(150_000);
+            continue;
         }
 
         if (!$isRouter && empty($latest['auto_reconnect'])) {

@@ -5,13 +5,16 @@ Panel web ligero en **PHP puro** (sin frameworks ni dependencias externas) para 
 ## Características
 
 - **SSH y Xray en un solo panel:** soporta túneles `SSH (-D)` y enlaces `vless://`, `trojan://` o `vmess://` (TCP, WebSocket, gRPC, HTTPUpgrade, xHTTP, TLS y Reality).
-- **Modo OpenClash · Reglas (Beta):**
-  - Gateway unificado sobre `bin/xray` (`socks5://127.0.0.1:1070` y `http://127.0.0.1:7890` configurables) sin bloquear los puertos individuales de cada servidor.
-  - **Reglas por sitio con Switch ON/OFF y prioridad (`↑`/`↓`):** enruta dominios, subdominios, palabras clave o IPs/CIDR hacia un servidor específico, `Directo` o `Bloquear`.
-  - **Regla Global (Fallback):** todo el tráfico que no coincida con ninguna regla activa sale globalmente por el destino seleccionado.
+- **Modo OpenClash Mod (`v0.47.110-PC`):**
+  - Interfaz estilizada con el tema claro/oscuro de OpenClash (`assets/openclash/css/oc.css`), banner informativo, **My IP** y conmutador rápido de tema Sol/Luna.
+  - Gateway unificado sobre `bin/xray` (`socks5://127.0.0.1:1070`, `http://127.0.0.1:7890` configurables) y API interna de estadísticas (`127.0.0.1:10085`) con métricas en vivo (`Up`, `Down`, `Up Total`, `Down Total`, `Connect`, `RAM`, `CPU %`, `Load Avg`).
+  - **Proxy Mode (`Rule` | `Global` | `Direct`)**, **Sniffer (`TLS/HTTP/QUIC`)** y **Disable QUIC (`UDP:443`)**.
+  - **Proxy Groups (`Failover` / `Load Balance`):** combina múltiples servidores con monitoreo `generate_204` o balanceo round-robin, y prueba de ping paralelo desde el panel.
+  - **Perfiles (`reyre-k`, `reyre-s` y personalizados) + Rule Providers (`rule_providers.json`):** 16 listas Clash importables (`reject`, `youtube`, `streaming`, `games`, `netflix`, `tiktok`, `whatsapp`, etc.), selector inline por categoría y descarga de script **`openclash-pc.pac`**.
+  - **Pestaña Network Live:** muestra las últimas 150 conexiones por dominio/IP/regla/servidor, pausa/inicio limpio, filtros e inspección JSON de cada conexión.
   - **Auto-proxy de escritorio (`desktop-proxy-sync.php`):** sincroniza opcionalmente el proxy del sistema GNOME (`gsettings`) al iniciar/detener el Gateway para aplicarlo automáticamente al navegador.
 - **Múltiples túneles simultáneos:** cada túnel escucha en su propio puerto local (`127.0.0.1:1080`, `127.0.0.1:1081`, etc.) con validación automática anti-colisiones.
-- **Watchdog persistente (`runner.php`):** cada túnel corre como demonio independiente en segundo plano con reconexión automática (`ServerAliveInterval=15`, reintento cada 3s si cae la sesión).
+- **Watchdog persistente (`runner.php`):** cada túnel corre como demonio independiente con reconexión automática (`ServerAliveInterval=15`), y recarga automática si un servidor Xray TLS con `insecure=1` rota su certificado remoto (`pinnedPeerCertSha256`).
 - **Sin `sudo` requerido:** el usuario del servidor web (`www-data`, `nginx`, `apache`) administra los procesos directamente mediante `proc_open` + `sshpass -e` / `bin/xray`.
 - **Probador cURL integrado:** ejecuta peticiones HTTPS reales a través de cualquier túnel activo (`CURLPROXY_SOCKS5_HOSTNAME`) mostrando código HTTP, latencia en ms e IP de salida.
 - **Logs en tiempo real y exportación:** visor de logs por túnel, snippet PHP listo para copiar y generador de unidad `systemd` para arranque con el sistema.
@@ -91,6 +94,8 @@ ssh-socks5-manager/
 ├── lib.php                 # Lógica de perfiles SSH/Xray, OpenClash Router, auth y exportadores
 ├── runner.php              # Watchdog CLI por túnel y del Gateway OpenClash
 ├── desktop-proxy-sync.php  # Sincronizador opcional de proxy GNOME/navegador (systemd --user)
+├── rule_providers.json     # Packs de reglas Clash (AdBlock/Reject, YouTube, Streaming, Games, etc.)
+├── assets/openclash/       # Hoja de estilos oc.css, iconos y fuente del tema OpenClash
 ├── bin/
 │   └── index.php           # Guardia HTTP 403 (colocar aquí el binario ejecutable xray)
 ├── data/
@@ -118,11 +123,23 @@ Todos los endpoints (excepto `login` y `logout`) requieren sesión iniciada (dev
 | `GET` | `?api=logs&id=...` | Devuelve las últimas líneas del log del túnel. |
 | `GET` | `?api=export&id=...` | Genera el snippet PHP cURL y la unidad `systemd` del túnel. |
 | `POST` | `?api=router_action` | Inicia, detiene o reinicia el Gateway OpenClash (`start`, `stop`, `restart`). |
-| `POST` | `?api=router_save` | Guarda puertos, Regla Global y opción `auto_system_proxy` del Gateway. |
-| `POST` | `?api=router_rule_save` | Crea o edita una regla de enrutamiento por dominio/keyword/IP. |
+| `POST` | `?api=router_save` | Guarda puertos, `proxy_mode`, `sniffer`, `disable_quic`, Regla Global y `auto_system_proxy`. |
+| `POST` | `?api=router_rule_save` | Crea o edita una regla (`domain`, `full`, `keyword`, `ip`, `clash`). |
+| `POST` | `?api=router_rule_target` | Cambia en 1 clic el destino de una regla y recarga el Gateway. |
 | `POST` | `?api=router_rule_toggle` | Activa o apaga el switch de una regla y recarga el Gateway si está activo. |
 | `POST` | `?api=router_rule_move` | Sube o baja la prioridad (`up`/`down`) de una regla. |
 | `POST` | `?api=router_rule_delete` | Elimina una regla del Gateway OpenClash. |
+| `POST` | `?api=router_group_save` | Crea o edita un Proxy Group (`failover` o `load_balance`). |
+| `POST` | `?api=router_group_delete` | Elimina un Proxy Group. |
+| `POST` | `?api=router_rule_import_provider` | Importa en 1 clic un Rule Provider desde `rule_providers.json`. |
+| `POST` | `?api=router_profile_apply_reyre` | Aplica la plantilla `reyre-k` o `reyre-s` usando tus servidores locales. |
+| `POST` | `?api=router_profile_save` / `_switch` / `_delete` | Guarda, cambia o elimina perfiles de configuración del Gateway. |
+| `POST` | `?api=router_ping` | Mide en paralelo latencia HTTP (`generate_204`) de todos los túneles activos. |
+| `GET` | `?api=router_myip` | Consulta IP pública, país e ISP saliendo por el Gateway. |
+| `GET` | `?api=router_pac` | Devuelve o descarga el script `openclash-pc.pac`. |
+| `GET` | `?api=router_network` / `POST` `?api=router_network_clear` | Lista las últimas 150 conexiones del Gateway o limpia el historial. |
+| `POST` | `?api=router_close_connections` | Limpia sesiones/logs y recarga limpiamente el Gateway. |
+| `GET` | `?api=router_config_raw` | Devuelve la configuración generada de Xray Core JSON y perfil activo. |
 | `POST` | `?api=router_test` | Prueba una URL vía el Gateway OpenClash y muestra qué regla coincidió. |
 
 ## Licencia
