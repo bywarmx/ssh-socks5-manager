@@ -55,7 +55,11 @@ trojan://tu-password@ejemplo.com:443?security=tls&sni=cdn.ejemplo.com&type=ws&ho
 
 #### 3. VMess + WebSocket + TLS (`vmess://`)
 
-Decodificado antes de Base64:
+```text
+vmess://eyJ2IjoiMiIsInBzIjoiVk1lc3MtV1MiLCJhZGQiOiJlamVtcGxvLmNvbSIsInBvcnQiOiI0NDMiLCJpZCI6IjExMTExMTExLTExMTEtMTExMS0xMTExLTExMTExMTExMTExMSIsImFpZCI6IjAiLCJzY3kiOiJhdXRvIiwibmV0Ijoid3MiLCJ0eXBlIjoibm9uZSIsImhvc3QiOiJjZG4uZWplbXBsby5jb20iLCJwYXRoIjoiL3ZtZXNzIiwidGxzIjoidGxzIiwic25pIjoiY2RuLmVqZW1wbG8uY29tIn0=
+```
+
+*(Contenido Base64 decodificado equivalente)*:
 
 ```json
 {

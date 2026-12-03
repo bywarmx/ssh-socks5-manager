@@ -1638,7 +1638,7 @@ async function doLogin(ev) {
       <input type="hidden" id="f-type" value="ssh">
       <div class="seg-tabs">
         <button type="button" class="seg-tab active" id="tab-ssh" onclick="setTunnelType('ssh')">SSH (-D)</button>
-        <button type="button" class="seg-tab" id="tab-xray" onclick="setTunnelType('xray')">VLESS · Trojan · VMess</button>
+        <button type="button" class="seg-tab" id="tab-xray" onclick="setTunnelType('xray')">Xray (URI / JSON)</button>
       </div>
       <div class="form-grid">
         <div class="full">
@@ -1647,11 +1647,17 @@ async function doLogin(ev) {
         </div>
 
         <div class="full" id="xray-fields" style="display:none;">
-          <label>Enlace URI o Config JSON (vless://, trojan://, vmess:// o Xray JSON) <span id="uri-hint" style="color:var(--muted)">*</span></label>
-          <textarea id="f-uri" rows="5" placeholder="vless://uuid@ip:443?security=tls&sni=...#Nombre&#10;o pega directamente tu JSON completo / outbound JSON de VLESS o Xray" oninput="onUriInput()" style="font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px;"></textarea>
+          <label>Enlace URI o Config JSON (vless://, trojan://, vmess:// o Xray JSON: shadowsocks, socks, http) <span id="uri-hint" style="color:var(--muted)">*</span></label>
+          <textarea id="f-uri" rows="5" placeholder="vless://uuid@ip:443?security=tls&sni=...#Nombre&#10;trojan://pass@ip:443?security=tls&sni=...#Nombre&#10;vmess://eyJ2IjoiMiIs...&#10;o pega directamente JSON de Xray (vless, trojan, vmess, shadowsocks, socks, http)" oninput="onUriInput()" style="font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px;"></textarea>
           <div class="preset-row">
             <span class="preset" onclick="formatXrayJsonField()">Formatear JSON</span>
-            <span class="preset" onclick="insertXrayJsonExample()">Ejemplo VLESS JSON</span>
+            <span class="preset" onclick="insertXrayExample('vless_uri')">Ej. VLESS URI</span>
+            <span class="preset" onclick="insertXrayExample('vless_json')">Ej. VLESS JSON</span>
+            <span class="preset" onclick="insertXrayExample('trojan_uri')">Ej. Trojan URI</span>
+            <span class="preset" onclick="insertXrayExample('vmess_uri')">Ej. VMess URI</span>
+            <span class="preset" onclick="insertXrayExample('ss_json')">Ej. Shadowsocks JSON</span>
+            <span class="preset" onclick="insertXrayExample('socks_json')">Ej. SOCKS5 JSON</span>
+            <span class="preset" onclick="insertXrayExample('http_json')">Ej. HTTP JSON</span>
           </div>
         </div>
 
@@ -3231,37 +3237,90 @@ function formatXrayJsonField() {
   }
 }
 
-function insertXrayJsonExample() {
-  const el = document.getElementById('f-uri');
-  if (el.value.trim() && !confirm('¿Reemplazar el contenido actual con una plantilla VLESS JSON de ejemplo?')) return;
-  el.value = JSON.stringify({
-    remarks: "Mi-VLESS-JSON",
+const XRAY_EXAMPLES = {
+  vless_uri: 'vless://11111111-1111-1111-1111-111111111111@ejemplo.com:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.cloudflare.com&fp=chrome&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=01ab&type=tcp#VLESS-Reality',
+  trojan_uri: 'trojan://tu-password@ejemplo.com:443?security=tls&sni=cdn.ejemplo.com&type=ws&host=cdn.ejemplo.com&path=%2Ftrojan#Trojan-WS',
+  vmess_uri: 'vmess://' + btoa(JSON.stringify({
+    v: '2', ps: 'VMess-WS', add: 'ejemplo.com', port: '443',
+    id: '11111111-1111-1111-1111-111111111111', aid: '0', scy: 'auto',
+    net: 'ws', type: 'none', host: 'cdn.ejemplo.com', path: '/vmess',
+    tls: 'tls', sni: 'cdn.ejemplo.com'
+  })),
+  vless_json: {
+    remarks: 'Mi-VLESS-JSON',
     outbounds: [{
-      protocol: "vless",
+      protocol: 'vless',
       settings: {
         vnext: [{
-          address: "example.com",
+          address: 'example.com',
           port: 443,
           users: [{
-            id: "00000000-0000-0000-0000-000000000000",
-            encryption: "none",
-            flow: "xtls-rprx-vision"
+            id: '00000000-0000-0000-0000-000000000000',
+            encryption: 'none',
+            flow: 'xtls-rprx-vision'
           }]
         }]
       },
       streamSettings: {
-        network: "tcp",
-        security: "tls",
+        network: 'tcp',
+        security: 'tls',
         tlsSettings: {
-          serverName: "example.com",
-          fingerprint: "firefox",
-          alpn: ["h2", "http/1.1"],
+          serverName: 'example.com',
+          fingerprint: 'firefox',
+          alpn: ['h2', 'http/1.1'],
           allowInsecure: true
         }
       }
     }]
-  }, null, 2);
+  },
+  ss_json: {
+    remarks: 'Shadowsocks-01',
+    protocol: 'shadowsocks',
+    settings: {
+      servers: [{
+        address: '198.51.100.20',
+        port: 8388,
+        method: 'aes-256-gcm',
+        password: 'tu-password-ss'
+      }]
+    }
+  },
+  socks_json: {
+    remarks: 'SOCKS5-Chain',
+    protocol: 'socks',
+    settings: {
+      servers: [{
+        address: '198.51.100.30',
+        port: 1080,
+        users: [{ user: 'usuario', pass: 'clave' }]
+      }]
+    }
+  },
+  http_json: {
+    remarks: 'HTTP-Upstream',
+    protocol: 'http',
+    settings: {
+      servers: [{
+        address: '198.51.100.40',
+        port: 8080,
+        users: [{ user: 'usuario', pass: 'clave' }]
+      }]
+    }
+  }
+};
+
+function insertXrayExample(kind) {
+  const sample = XRAY_EXAMPLES[kind || 'vless_json'];
+  if (!sample) return;
+  const el = document.getElementById('f-uri');
+  if (el.value.trim() && !confirm('¿Reemplazar el contenido actual con este ejemplo?')) return;
+  el.value = typeof sample === 'string' ? sample : JSON.stringify(sample, null, 2);
+  document.getElementById('f-name').value = '';
   onUriInput();
+}
+
+function insertXrayJsonExample() {
+  insertXrayExample('vless_json');
 }
 
 function setSshPassVis(visible) {
