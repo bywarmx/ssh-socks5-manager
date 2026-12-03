@@ -1647,17 +1647,119 @@ async function doLogin(ev) {
         </div>
 
         <div class="full" id="xray-fields" style="display:none;">
-          <label>Enlace URI o Config JSON (vless://, trojan://, vmess:// o Xray JSON: shadowsocks, socks, http) <span id="uri-hint" style="color:var(--muted)">*</span></label>
-          <textarea id="f-uri" rows="5" placeholder="vless://uuid@ip:443?security=tls&sni=...#Nombre&#10;trojan://pass@ip:443?security=tls&sni=...#Nombre&#10;vmess://eyJ2IjoiMiIs...&#10;o pega directamente JSON de Xray (vless, trojan, vmess, shadowsocks, socks, http)" oninput="onUriInput()" style="font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px;"></textarea>
-          <div class="preset-row">
-            <span class="preset" onclick="formatXrayJsonField()">Formatear JSON</span>
-            <span class="preset" onclick="insertXrayExample('vless_uri')">Ej. VLESS URI</span>
-            <span class="preset" onclick="insertXrayExample('vless_json')">Ej. VLESS JSON</span>
-            <span class="preset" onclick="insertXrayExample('trojan_uri')">Ej. Trojan URI</span>
-            <span class="preset" onclick="insertXrayExample('vmess_uri')">Ej. VMess URI</span>
-            <span class="preset" onclick="insertXrayExample('ss_json')">Ej. Shadowsocks JSON</span>
-            <span class="preset" onclick="insertXrayExample('socks_json')">Ej. SOCKS5 JSON</span>
-            <span class="preset" onclick="insertXrayExample('http_json')">Ej. HTTP JSON</span>
+          <div class="seg-tabs" style="margin-bottom:10px;">
+            <button type="button" class="seg-tab active" id="xray-mode-uri-btn" onclick="setXrayInputMode('uri')">Enlace URI / JSON</button>
+            <button type="button" class="seg-tab" id="xray-mode-manual-btn" onclick="setXrayInputMode('manual')">Formulario Manual</button>
+          </div>
+          <div id="xray-uri-box">
+            <label>Enlace URI o Config JSON (vless://, trojan://, vmess:// o Xray JSON: shadowsocks, socks, http) <span id="uri-hint" style="color:var(--muted)">*</span></label>
+            <textarea id="f-uri" rows="5" placeholder="vless://uuid@ip:443?security=tls&sni=...#Nombre&#10;trojan://pass@ip:443?security=tls&sni=...#Nombre&#10;vmess://eyJ2IjoiMiIs...&#10;o pega directamente JSON de Xray (vless, trojan, vmess, shadowsocks, socks, http)" oninput="onUriInput()" style="font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px;"></textarea>
+            <div class="preset-row">
+              <span class="preset" onclick="formatXrayJsonField()">Formatear JSON</span>
+              <span class="preset" onclick="insertXrayExample('vless_uri')">Ej. VLESS URI</span>
+              <span class="preset" onclick="insertXrayExample('vless_json')">Ej. VLESS JSON</span>
+              <span class="preset" onclick="insertXrayExample('trojan_uri')">Ej. Trojan URI</span>
+              <span class="preset" onclick="insertXrayExample('vmess_uri')">Ej. VMess URI</span>
+              <span class="preset" onclick="insertXrayExample('ss_json')">Ej. Shadowsocks JSON</span>
+              <span class="preset" onclick="insertXrayExample('socks_json')">Ej. SOCKS5 JSON</span>
+              <span class="preset" onclick="insertXrayExample('http_json')">Ej. HTTP JSON</span>
+            </div>
+          </div>
+          <div id="xray-manual-box" style="display:none;">
+            <div class="form-grid">
+              <div>
+                <label>Protocolo *</label>
+                <select id="xm-proto" onchange="updateXrayManualFields()">
+                  <option value="vless">VLESS</option>
+                  <option value="trojan">Trojan</option>
+                  <option value="vmess">VMess</option>
+                  <option value="shadowsocks">Shadowsocks</option>
+                  <option value="socks">SOCKS5 (upstream)</option>
+                  <option value="http">HTTP (upstream)</option>
+                </select>
+              </div>
+              <div>
+                <label>Puerto remoto *</label>
+                <input type="number" id="xm-port" min="1" max="65535" value="443">
+              </div>
+              <div class="full">
+                <label>Servidor / Host *</label>
+                <input type="text" id="xm-host" placeholder="ejemplo.com o IP">
+              </div>
+              <div id="xm-user-wrap" style="display:none;">
+                <label>Usuario (opcional)</label>
+                <input type="text" id="xm-user" placeholder="usuario">
+              </div>
+              <div id="xm-secret-wrap" class="full">
+                <label id="xm-secret-label">UUID / Contraseña *</label>
+                <input type="text" id="xm-secret" placeholder="UUID (VLESS/VMess) o Password (Trojan/SS)">
+              </div>
+              <div id="xm-method-wrap" style="display:none;">
+                <label>Método / Cifrado</label>
+                <input type="text" id="xm-method" value="aes-256-gcm" placeholder="aes-256-gcm, chacha20-poly1305, auto">
+              </div>
+              <div id="xm-flow-wrap">
+                <label>Flow (opcional)</label>
+                <select id="xm-flow">
+                  <option value="">(ninguno)</option>
+                  <option value="xtls-rprx-vision">xtls-rprx-vision</option>
+                </select>
+              </div>
+              <div id="xm-net-wrap">
+                <label>Transporte (network)</label>
+                <select id="xm-net" onchange="updateXrayManualFields()">
+                  <option value="tcp">tcp</option>
+                  <option value="ws">ws (WebSocket)</option>
+                  <option value="grpc">grpc</option>
+                  <option value="httpupgrade">httpupgrade</option>
+                  <option value="xhttp">xhttp</option>
+                </select>
+              </div>
+              <div id="xm-sec-wrap">
+                <label>Seguridad</label>
+                <select id="xm-sec" onchange="updateXrayManualFields()">
+                  <option value="none">none</option>
+                  <option value="tls" selected>tls</option>
+                  <option value="reality">reality</option>
+                </select>
+              </div>
+              <div id="xm-wshost-wrap" style="display:none;">
+                <label>Host Header / Authority</label>
+                <input type="text" id="xm-wshost" placeholder="cdn.ejemplo.com">
+              </div>
+              <div id="xm-path-wrap" style="display:none;">
+                <label id="xm-path-label">Path / ServiceName</label>
+                <input type="text" id="xm-path" value="/" placeholder="/ws">
+              </div>
+              <div id="xm-sni-wrap">
+                <label>SNI (Server Name)</label>
+                <input type="text" id="xm-sni" placeholder="cdn.ejemplo.com">
+              </div>
+              <div id="xm-fp-wrap">
+                <label>Fingerprint uTLS</label>
+                <select id="xm-fp">
+                  <option value="">(por defecto)</option>
+                  <option value="chrome">chrome</option>
+                  <option value="firefox">firefox</option>
+                  <option value="safari">safari</option>
+                  <option value="ios">ios</option>
+                  <option value="edge">edge</option>
+                  <option value="random">random</option>
+                </select>
+              </div>
+              <div id="xm-pbk-wrap" style="display:none;">
+                <label>Reality Public Key (pbk) *</label>
+                <input type="text" id="xm-pbk" placeholder="Clave pública Reality">
+              </div>
+              <div id="xm-sid-wrap" style="display:none;">
+                <label>Reality Short ID (sid)</label>
+                <input type="text" id="xm-sid" placeholder="ej. 01ab">
+              </div>
+              <div class="full check-row" id="xm-insecure-wrap">
+                <input type="checkbox" id="xm-insecure">
+                <label for="xm-insecure" style="margin:0; font-weight:500;">Permitir certificado TLS inseguro (autofirmado / pin SHA-256)</label>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -3171,7 +3273,252 @@ async function loadInlineLogs() {
 function openModal(id) { document.getElementById(id).classList.add('open'); }
 function closeModal(id) { document.getElementById(id).classList.remove('open'); }
 
+let xrayInputMode = 'uri';
+let tunnelModalIsEdit = false;
+
+function setXrayInputMode(mode) {
+  const prev = xrayInputMode;
+  xrayInputMode = mode === 'manual' ? 'manual' : 'uri';
+  document.getElementById('xray-mode-uri-btn').classList.toggle('active', xrayInputMode === 'uri');
+  document.getElementById('xray-mode-manual-btn').classList.toggle('active', xrayInputMode === 'manual');
+  document.getElementById('xray-uri-box').style.display = xrayInputMode === 'uri' ? 'block' : 'none';
+  document.getElementById('xray-manual-box').style.display = xrayInputMode === 'manual' ? 'block' : 'none';
+  const isXray = (document.getElementById('f-type').value || 'ssh') === 'xray';
+  document.getElementById('f-uri').required = isXray && xrayInputMode === 'uri' && !tunnelModalIsEdit;
+
+  if (xrayInputMode === 'manual' && prev !== 'manual') {
+    populateManualFromUri(document.getElementById('f-uri').value.trim());
+    updateXrayManualFields();
+  } else if (xrayInputMode === 'uri' && prev === 'manual') {
+    try {
+      const generated = buildManualXrayUriOrJson(false);
+      if (generated) {
+        document.getElementById('f-uri').value = generated;
+        onUriInput();
+      }
+    } catch (_) {}
+  }
+}
+
+function updateXrayManualFields() {
+  const proto = document.getElementById('xm-proto').value;
+  const net = document.getElementById('xm-net').value;
+  const secEl = document.getElementById('xm-sec');
+  const isUpstream = proto === 'socks' || proto === 'http';
+  const isSS = proto === 'shadowsocks';
+  const isStreamProto = proto === 'vless' || proto === 'trojan' || proto === 'vmess';
+
+  if ((isSS || proto === 'socks') && secEl.value !== 'none') {
+    secEl.value = 'none';
+  }
+  const sec = secEl.value;
+
+  document.getElementById('xm-user-wrap').style.display = isUpstream ? 'block' : 'none';
+  document.getElementById('xm-secret-wrap').classList.toggle('full', !isUpstream);
+  document.getElementById('xm-secret-label').textContent =
+    proto === 'vless' || proto === 'vmess' ? 'UUID *'
+    : (isUpstream ? 'Contraseña (opcional)' : 'Contraseña / Password *');
+  document.getElementById('xm-method-wrap').style.display = (isSS || proto === 'vmess') ? 'block' : 'none';
+  if (isSS && (!document.getElementById('xm-method').value || document.getElementById('xm-method').value === 'auto')) {
+    document.getElementById('xm-method').value = 'aes-256-gcm';
+  } else if (proto === 'vmess' && !document.getElementById('xm-method').value) {
+    document.getElementById('xm-method').value = 'auto';
+  }
+  document.getElementById('xm-flow-wrap').style.display = proto === 'vless' ? 'block' : 'none';
+  document.getElementById('xm-net-wrap').style.display = isStreamProto ? 'block' : 'none';
+  document.getElementById('xm-sec-wrap').style.display = (isStreamProto || proto === 'http') ? 'block' : 'none';
+
+  const hasPathNet = isStreamProto && net !== 'tcp';
+  const hasWsHost = isStreamProto && ['ws', 'httpupgrade', 'xhttp'].includes(net);
+  document.getElementById('xm-wshost-wrap').style.display = hasWsHost ? 'block' : 'none';
+  document.getElementById('xm-path-wrap').style.display = hasPathNet ? 'block' : 'none';
+  document.getElementById('xm-path-label').textContent = net === 'grpc' ? 'gRPC ServiceName' : 'Path';
+
+  const showTlsFields = (isStreamProto || proto === 'http') && (sec === 'tls' || sec === 'reality');
+  document.getElementById('xm-sni-wrap').style.display = showTlsFields ? 'block' : 'none';
+  document.getElementById('xm-fp-wrap').style.display = showTlsFields ? 'block' : 'none';
+  document.getElementById('xm-pbk-wrap').style.display = isStreamProto && sec === 'reality' ? 'block' : 'none';
+  document.getElementById('xm-sid-wrap').style.display = isStreamProto && sec === 'reality' ? 'block' : 'none';
+  document.getElementById('xm-insecure-wrap').style.display = showTlsFields && sec === 'tls' ? 'flex' : 'none';
+}
+
+function populateManualFromUri(raw) {
+  if (!raw) {
+    document.getElementById('xm-proto').value = 'vless';
+    document.getElementById('xm-host').value = '';
+    document.getElementById('xm-port').value = 443;
+    document.getElementById('xm-secret').value = '';
+    document.getElementById('xm-user').value = '';
+    document.getElementById('xm-net').value = 'tcp';
+    document.getElementById('xm-sec').value = 'tls';
+    return;
+  }
+  try {
+    if (raw.startsWith('{') || raw.startsWith('[')) {
+      const obj = JSON.parse(raw);
+      const ob = Array.isArray(obj.outbounds) ? obj.outbounds[0] : (Array.isArray(obj) ? obj[0] : obj);
+      if (!ob || typeof ob !== 'object') return;
+      const proto = String(ob.protocol || ob.proto || 'vless').toLowerCase();
+      document.getElementById('xm-proto').value = proto === 'ss' ? 'shadowsocks' : (proto === 'socks5' ? 'socks' : proto);
+      const v = ob.settings?.vnext?.[0];
+      const s = ob.settings?.servers?.[0];
+      const host = v?.address || s?.address || ob.address || ob.server || '';
+      const port = v?.port || s?.port || ob.port || 443;
+      document.getElementById('xm-host').value = host;
+      document.getElementById('xm-port').value = port;
+      const u0 = v?.users?.[0] || s?.users?.[0] || {};
+      document.getElementById('xm-user').value = u0.user || ob.username || ob.user || '';
+      document.getElementById('xm-secret').value = u0.id || u0.pass || s?.password || ob.id || ob.password || '';
+      document.getElementById('xm-method').value = s?.method || u0.security || ob.method || ob.cipher || (proto === 'vmess' ? 'auto' : 'aes-256-gcm');
+      document.getElementById('xm-flow').value = u0.flow || ob.flow || '';
+      const st = ob.streamSettings || {};
+      document.getElementById('xm-net').value = st.network || ob.network || 'tcp';
+      document.getElementById('xm-sec').value = st.security || ob.security || 'none';
+      const tls = st.tlsSettings || {};
+      const real = st.realitySettings || {};
+      document.getElementById('xm-sni').value = tls.serverName || real.serverName || ob.sni || '';
+      document.getElementById('xm-fp').value = tls.fingerprint || real.fingerprint || ob.fp || '';
+      document.getElementById('xm-pbk').value = real.publicKey || ob.pbk || '';
+      document.getElementById('xm-sid').value = real.shortId || ob.sid || '';
+      document.getElementById('xm-insecure').checked = !!(tls.allowInsecure || ob.allowInsecure || tls.pinnedPeerCertSha256);
+      const ws = st.wsSettings || st.httpupgradeSettings || st.xhttpSettings || {};
+      document.getElementById('xm-path').value = ws.path || st.grpcSettings?.serviceName || ob.path || '/';
+      document.getElementById('xm-wshost').value = ws.host || ws.headers?.Host || ob.host || '';
+      return;
+    }
+    if (raw.startsWith('vmess://')) {
+      const vm = JSON.parse(atob(raw.slice(8).trim()));
+      document.getElementById('xm-proto').value = 'vmess';
+      document.getElementById('xm-host').value = vm.add || '';
+      document.getElementById('xm-port').value = vm.port || 443;
+      document.getElementById('xm-secret').value = vm.id || '';
+      document.getElementById('xm-method').value = vm.scy || 'auto';
+      document.getElementById('xm-net').value = vm.net || 'tcp';
+      document.getElementById('xm-sec').value = vm.tls === 'tls' ? 'tls' : 'none';
+      document.getElementById('xm-wshost').value = vm.host || '';
+      document.getElementById('xm-path').value = vm.path || '/';
+      document.getElementById('xm-sni').value = vm.sni || vm.host || '';
+      document.getElementById('xm-fp').value = vm.fp || '';
+      document.getElementById('xm-insecure').checked = !!(vm.allowInsecure == 1 || vm.allowInsecure === true);
+      return;
+    }
+    if (raw.startsWith('vless://') || raw.startsWith('trojan://')) {
+      const u = new URL(raw);
+      const p = raw.startsWith('trojan://') ? 'trojan' : 'vless';
+      const q = u.searchParams;
+      document.getElementById('xm-proto').value = p;
+      document.getElementById('xm-host').value = u.hostname || '';
+      document.getElementById('xm-port').value = u.port || 443;
+      document.getElementById('xm-secret').value = decodeURIComponent(u.username || '');
+      document.getElementById('xm-flow').value = q.get('flow') || '';
+      document.getElementById('xm-net').value = q.get('type') || q.get('net') || 'tcp';
+      document.getElementById('xm-sec').value = q.get('security') || (p === 'trojan' ? 'tls' : 'none');
+      document.getElementById('xm-wshost').value = q.get('host') || '';
+      document.getElementById('xm-path').value = q.get('serviceName') || q.get('path') || '/';
+      document.getElementById('xm-sni').value = q.get('sni') || '';
+      document.getElementById('xm-fp').value = q.get('fp') || '';
+      document.getElementById('xm-pbk').value = q.get('pbk') || '';
+      document.getElementById('xm-sid').value = q.get('sid') || '';
+      document.getElementById('xm-insecure').checked = q.get('allowInsecure') === '1' || q.get('insecure') === '1';
+    }
+  } catch (_) {}
+}
+
+function buildManualXrayUriOrJson(strict = true) {
+  const proto = document.getElementById('xm-proto').value;
+  const host = document.getElementById('xm-host').value.trim();
+  const port = parseInt(document.getElementById('xm-port').value, 10) || 443;
+  const user = document.getElementById('xm-user').value.trim();
+  const secret = document.getElementById('xm-secret').value.trim();
+  const method = document.getElementById('xm-method').value.trim();
+  const flow = document.getElementById('xm-flow').value.trim();
+  const net = document.getElementById('xm-net').value || 'tcp';
+  const sec = document.getElementById('xm-sec').value || 'none';
+  const wsHost = document.getElementById('xm-wshost').value.trim();
+  const path = document.getElementById('xm-path').value.trim() || '/';
+  const sni = document.getElementById('xm-sni').value.trim();
+  const fp = document.getElementById('xm-fp').value.trim();
+  const pbk = document.getElementById('xm-pbk').value.trim();
+  const sid = document.getElementById('xm-sid').value.trim();
+  const insecure = document.getElementById('xm-insecure').checked;
+  const label = (document.getElementById('f-name').value.trim() || host || proto);
+
+  if (!host) {
+    if (strict) throw new Error('Ingresa el servidor / host remoto');
+    return '';
+  }
+  const needsSecret = !['socks', 'http'].includes(proto);
+  if (needsSecret && !secret) {
+    if (strict) throw new Error(proto === 'vless' || proto === 'vmess' ? 'Ingresa el UUID' : 'Ingresa la contraseña / password');
+    return '';
+  }
+  if (sec === 'reality' && !pbk && strict) {
+    throw new Error('Ingresa la Public Key (pbk) para Reality');
+  }
+
+  if (proto === 'vless' || proto === 'trojan') {
+    const q = new URLSearchParams();
+    if (proto === 'vless') {
+      q.set('encryption', 'none');
+      if (flow) q.set('flow', flow);
+    }
+    q.set('type', net);
+    q.set('security', sec);
+    if (net === 'grpc') {
+      if (path) q.set('serviceName', path.replace(/^\/+/, ''));
+    } else if (net !== 'tcp') {
+      q.set('path', path);
+      if (wsHost) q.set('host', wsHost);
+    }
+    if (sec === 'tls' || sec === 'reality') {
+      if (sni) q.set('sni', sni);
+      if (fp) q.set('fp', fp);
+    }
+    if (sec === 'tls' && insecure) q.set('allowInsecure', '1');
+    if (sec === 'reality') {
+      q.set('pbk', pbk);
+      if (sid) q.set('sid', sid);
+    }
+    const hFmt = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+    return `${proto}://${encodeURIComponent(secret)}@${hFmt}:${port}?${q.toString()}#${encodeURIComponent(label)}`;
+  }
+
+  if (proto === 'vmess') {
+    const vm = {
+      v: '2', ps: label, add: host, port: String(port), id: secret,
+      aid: '0', scy: method || 'auto', net, type: 'none',
+      host: wsHost, path: net === 'grpc' ? path.replace(/^\/+/, '') : path,
+      tls: sec === 'tls' ? 'tls' : '', sni
+    };
+    if (fp) vm.fp = fp;
+    if (insecure && sec === 'tls') vm.allowInsecure = 1;
+    return 'vmess://' + btoa(unescape(encodeURIComponent(JSON.stringify(vm))));
+  }
+
+  if (proto === 'shadowsocks') {
+    return JSON.stringify({
+      remarks: label,
+      protocol: 'shadowsocks',
+      settings: {
+        servers: [{ address: host, port, method: method || 'aes-256-gcm', password: secret }]
+      }
+    }, null, 2);
+  }
+
+  const srv = { address: host, port };
+  if (user || secret) srv.users = [{ user, pass: secret }];
+  const ob = { remarks: label, protocol: proto, settings: { servers: [srv] } };
+  if (proto === 'http' && sec === 'tls') {
+    const tls = { serverName: sni || host };
+    if (fp) tls.fingerprint = fp;
+    if (insecure) tls.allowInsecure = true;
+    ob.streamSettings = { network: 'tcp', security: 'tls', tlsSettings: tls };
+  }
+  return JSON.stringify(ob, null, 2);
+}
+
 function setTunnelType(type, isEdit = false) {
+  tunnelModalIsEdit = !!isEdit;
   document.getElementById('f-type').value = type;
   document.getElementById('tab-ssh').classList.toggle('active', type === 'ssh');
   document.getElementById('tab-xray').classList.toggle('active', type === 'xray');
@@ -3186,7 +3533,7 @@ function setTunnelType(type, isEdit = false) {
   document.getElementById('f-ssh-port').required = !isXray;
   document.getElementById('f-ssh-user').required = !isXray;
   document.getElementById('f-ssh-pass').required = !isXray && !isEdit;
-  document.getElementById('f-uri').required = isXray && !isEdit;
+  document.getElementById('f-uri').required = isXray && xrayInputMode === 'uri' && !isEdit;
 }
 
 function onUriInput() {
@@ -3352,6 +3699,7 @@ function openFormModal(id = '') {
     if (type === 'xray') {
       document.getElementById('f-uri').value = t.uri || '';
       document.getElementById('uri-hint').textContent = '*';
+      setXrayInputMode('uri');
       setTunnelType('xray', true);
     } else {
       document.getElementById('f-ssh-host').value = t.ssh_host || '';
@@ -3371,6 +3719,7 @@ function openFormModal(id = '') {
     document.getElementById('uri-hint').textContent = '*';
     document.getElementById('f-auto').checked = true;
     setSshPassVis(false);
+    setXrayInputMode('uri');
     setTunnelType('ssh', false);
   }
   openModal('form-modal');
@@ -3428,7 +3777,9 @@ async function saveTunnel(ev) {
       notes: document.getElementById('f-notes').value,
     };
     if (type === 'xray') {
-      payload.uri = document.getElementById('f-uri').value;
+      payload.uri = xrayInputMode === 'manual'
+        ? buildManualXrayUriOrJson(true)
+        : document.getElementById('f-uri').value;
     } else {
       payload.ssh_host = document.getElementById('f-ssh-host').value;
       payload.ssh_port = parseInt(document.getElementById('f-ssh-port').value, 10);

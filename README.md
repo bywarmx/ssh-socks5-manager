@@ -29,13 +29,15 @@ Panel web ligero en **PHP puro** (sin frameworks ni dependencias externas) para 
 | Protocolo | Formato aceptado | Transportes / Seguridad | Observaciones |
 | :--- | :--- | :--- | :--- |
 | **SSH (`-D`)** | Formulario SSH / Clash YAML (`type: ssh`) | OpenSSH (`22`), Dropbear (`442`), `sshpass -e` | Túnel SOCKS5 dinámico con `ServerAliveInterval=15` |
-| **VLESS** | URI `vless://` / JSON Xray / Clash YAML | `tcp`, `ws`, `grpc`, `httpupgrade`, `xhttp` (`splithttp`) · `none`, `tls`, `reality` | Soporta `flow` (`xtls-rprx-vision`), `sni`, `fp`, `pbk`, `sid`, `spx` |
-| **Trojan** | URI `trojan://` / JSON Xray / Clash YAML | `tcp`, `ws`, `grpc`, `httpupgrade`, `xhttp` · `tls`, `reality` | TLS activo por defecto si no se especifica |
-| **VMess** | URI `vmess://` (Base64 JSON) / JSON Xray / Clash YAML | `tcp`, `ws`, `grpc`, `httpupgrade`, `xhttp` · `none`, `tls` | Cifrado configurable (`auto`, `aes-128-gcm`, `chacha20-poly1305`, `none`) |
-| **Shadowsocks** | **JSON Xray** (`protocol: "shadowsocks"`) | Streams TCP/UDP nativos de Xray | Debe usar `settings.servers[0]` (o formato JSON completo con `outbounds`) |
-| **SOCKS5 (upstream)** | **JSON Xray** (`protocol: "socks"`) | TCP / UDP · Auth usuario/clave opcional | Útil para encadenar otro proxy SOCKS5 externo |
-| **HTTP (upstream)** | **JSON Xray** (`protocol: "http"`) | HTTP CONNECT · Auth usuario/clave opcional | Salida a través de un proxy HTTP externo |
+| **VLESS** | **Formulario Manual** / URI `vless://` / JSON Xray / Clash YAML | `tcp`, `ws`, `grpc`, `httpupgrade`, `xhttp` (`splithttp`) · `none`, `tls`, `reality` | Soporta `flow` (`xtls-rprx-vision`), `sni`, `fp`, `pbk`, `sid`, `spx` |
+| **Trojan** | **Formulario Manual** / URI `trojan://` / JSON Xray / Clash YAML | `tcp`, `ws`, `grpc`, `httpupgrade`, `xhttp` · `tls`, `reality` | TLS activo por defecto si no se especifica |
+| **VMess** | **Formulario Manual** / URI `vmess://` / JSON Xray / Clash YAML | `tcp`, `ws`, `grpc`, `httpupgrade`, `xhttp` · `none`, `tls` | Cifrado configurable (`auto`, `aes-128-gcm`, `chacha20-poly1305`, `none`) |
+| **Shadowsocks** | **Formulario Manual** / **JSON Xray** / Clash YAML (`type: ss`) | Streams TCP/UDP nativos de Xray | Acepta `cipher`/`method` (`aes-256-gcm`, `chacha20-poly1305`, etc.) |
+| **SOCKS5 (upstream)** | **Formulario Manual** / **JSON Xray** / Clash YAML (`type: socks5`) | TCP / UDP · Auth usuario/clave opcional | Útil para encadenar otro proxy SOCKS5 externo |
+| **HTTP (upstream)** | **Formulario Manual** / **JSON Xray** / Clash YAML (`type: http`) | HTTP CONNECT · Auth y TLS opcionales | Salida a través de un proxy HTTP externo |
 | **Gateway local** | Inbound Xray (`buildRouterConfig`) | `socks` (`127.0.0.1:1070`) + `http` (`127.0.0.1:7890`) | Expone ambos protocolos locales hacia tus túneles activos |
+
+> En el modal **`+ Nuevo Servidor`** puedes alternar entre **`Enlace URI / JSON`** (con botones de ejemplo en 1 clic) y **`Formulario Manual`** para llenar campo por campo cualquiera de los protocolos Xray sin armar enlaces a mano.
 
 > **Nota técnica (`wireguard` / `hysteria`):** el binario incluido (`bin/xray` `Xray 26.11.9`) compila soporte para `wireguard` y `hysteria`, pero el parser actual (`parseXrayJsonInput` / `extractXrayOutboundEndpoint` en `lib.php`) exige `settings.vnext[0].address` o `settings.servers[0].address` (o `address` en el nivel raíz), por lo que todavía no acepta esquemas `wireguard` (`peers[0].endpoint`) ni `hysteria` directamente desde la interfaz.
 
@@ -44,7 +46,7 @@ Panel web ligero en **PHP puro** (sin frameworks ni dependencias externas) para 
 #### 1. VLESS + Reality + XTLS Vision (`vless://`)
 
 ```text
-vless://11111111-1111-1111-1111-111111111111@ejemplo.com:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.cloudflare.com&fp=chrome&pbk=CLAVE_PUBLICA_REALITY&sid=01ab&type=tcp#VLESS-Reality
+vless://11111111-1111-1111-1111-111111111111@ejemplo.com:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.cloudflare.com&fp=chrome&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=01ab&type=tcp#VLESS-Reality
 ```
 
 #### 2. Trojan + WebSocket + TLS (`trojan://`)
@@ -144,7 +146,9 @@ Pega el JSON completo en el campo **URI o JSON Xray** (el panel conserva el `out
 }
 ```
 
-#### 6. SSH dinámico (`ssh -N -D`) desde formulario o Clash YAML
+#### 6. Campos manuales en **Editor YAML (`Servers (proxies)`)** — todos los protocolos
+
+En **Editar Servers YAML** (o en suscripciones `.yaml`) puedes definir cualquiera de los protocolos de forma manual sin usar `uri:`:
 
 ```yaml
 proxies:
@@ -157,6 +161,82 @@ proxies:
     listen-host: 127.0.0.1
     listen-port: 1080
     auto-reconnect: true
+
+  - name: "VLESS Reality Manual"
+    type: vless
+    server: 198.51.100.1
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+    flow: xtls-rprx-vision
+    network: tcp
+    tls: true
+    servername: www.cloudflare.com
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+      short-id: 01ab
+    listen-host: 127.0.0.1
+    listen-port: 1081
+
+  - name: "Trojan WS TLS Manual"
+    type: trojan
+    server: 198.51.100.2
+    port: 443
+    password: tu-password-trojan
+    network: ws
+    tls: true
+    sni: cdn.ejemplo.com
+    ws-opts:
+      path: /trojan
+      headers:
+        Host: cdn.ejemplo.com
+    listen-host: 127.0.0.1
+    listen-port: 1082
+
+  - name: "VMess WS TLS Manual"
+    type: vmess
+    server: 198.51.100.3
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+    cipher: auto
+    network: ws
+    tls: true
+    servername: cdn.ejemplo.com
+    ws-opts:
+      path: /vmess
+      headers:
+        Host: cdn.ejemplo.com
+    listen-host: 127.0.0.1
+    listen-port: 1083
+
+  - name: "Shadowsocks Manual"
+    type: ss
+    server: 198.51.100.4
+    port: 8388
+    cipher: aes-256-gcm
+    password: tu-password-ss
+    listen-host: 127.0.0.1
+    listen-port: 1084
+
+  - name: "SOCKS5 Upstream Manual"
+    type: socks5
+    server: 198.51.100.5
+    port: 1080
+    username: usuario
+    password: clave
+    listen-host: 127.0.0.1
+    listen-port: 1085
+
+  - name: "HTTP Upstream TLS Manual"
+    type: http
+    server: 198.51.100.6
+    port: 8443
+    username: usuario
+    password: clave
+    tls: true
+    sni: proxy.ejemplo.com
+    listen-host: 127.0.0.1
+    listen-port: 1086
 ```
 
 ## Requisitos

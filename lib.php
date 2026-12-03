@@ -402,22 +402,34 @@ function extractXrayOutboundEndpoint(array $ob): array
 function normalizeFlatXrayOutbound(array $j): array
 {
     $proto = strtolower(trim((string) ($j['protocol'] ?? $j['proto'] ?? 'vless')));
+    if ($proto === 'ss') {
+        $proto = 'shadowsocks';
+    } elseif ($proto === 'socks5') {
+        $proto = 'socks';
+    }
     $host  = trim((string) ($j['address'] ?? $j['server'] ?? $j['add'] ?? ''));
     $port  = (int) ($j['port'] ?? 443);
-    $id    = trim((string) ($j['id'] ?? $j['uuid'] ?? $j['password'] ?? $j['secret'] ?? ''));
-    if ($host === '' || $id === '') {
+    $user  = trim((string) ($j['username'] ?? $j['user'] ?? ''));
+    $pass  = trim((string) ($j['password'] ?? $j['pass'] ?? ''));
+    $id    = trim((string) ($j['id'] ?? $j['uuid'] ?? ($pass !== '' ? $pass : ($j['secret'] ?? ''))));
+    $needsSecret = !in_array($proto, ['socks', 'http'], true);
+    if ($host === '' || ($needsSecret && $id === '')) {
         throw new InvalidArgumentException('JSON Xray incompleto (falta address/server o id/password)');
     }
-    $enc  = trim((string) ($j['encryption'] ?? ($proto === 'vmess' ? 'auto' : 'none')));
-    $flow = trim((string) ($j['flow'] ?? ''));
-    $net  = strtolower(trim((string) ($j['network'] ?? $j['type'] ?? 'tcp'))) ?: 'tcp';
-    $sec  = strtolower(trim((string) ($j['security'] ?? ($proto === 'trojan' ? 'tls' : 'none')))) ?: 'none';
-    $sni  = trim((string) ($j['sni'] ?? $j['serverName'] ?? ''));
-    $fp   = trim((string) ($j['fp'] ?? $j['fingerprint'] ?? ''));
-    $path = (string) ($j['path'] ?? '/');
-    $wsh  = trim((string) ($j['host'] ?? $j['ws_host'] ?? ''));
-    $alpn = $j['alpn'] ?? '';
-    $insec = !empty($j['allowInsecure']) || !empty($j['insecure']);
+    if ($port < 1 || $port > 65535) {
+        throw new InvalidArgumentException('Puerto inválido en JSON Xray');
+    }
+    $enc    = trim((string) ($j['encryption'] ?? ($proto === 'vmess' ? 'auto' : 'none')));
+    $method = trim((string) ($j['method'] ?? $j['cipher'] ?? ($j['encryption'] ?? ''))) ?: 'aes-256-gcm';
+    $flow   = trim((string) ($j['flow'] ?? ''));
+    $net    = strtolower(trim((string) ($j['network'] ?? $j['type'] ?? 'tcp'))) ?: 'tcp';
+    $sec    = strtolower(trim((string) ($j['security'] ?? ($proto === 'trojan' ? 'tls' : 'none')))) ?: 'none';
+    $sni    = trim((string) ($j['sni'] ?? $j['serverName'] ?? ''));
+    $fp     = trim((string) ($j['fp'] ?? $j['fingerprint'] ?? ''));
+    $path   = (string) ($j['path'] ?? '/');
+    $wsh    = trim((string) ($j['host'] ?? $j['ws_host'] ?? ''));
+    $alpn   = $j['alpn'] ?? '';
+    $insec  = !empty($j['allowInsecure']) || !empty($j['insecure']);
 
     $ob = ['protocol' => $proto];
     if ($proto === 'vless') {
@@ -428,6 +440,19 @@ function normalizeFlatXrayOutbound(array $j): array
         $ob['settings'] = ['vnext' => [['address' => $host, 'port' => $port, 'users' => [$u]]]];
     } elseif ($proto === 'trojan') {
         $ob['settings'] = ['servers' => [['address' => $host, 'port' => $port, 'password' => $id]]];
+    } elseif ($proto === 'shadowsocks') {
+        $ob['settings'] = ['servers' => [[
+            'address'  => $host,
+            'port'     => $port,
+            'method'   => $method,
+            'password' => $id,
+        ]]];
+    } elseif (in_array($proto, ['socks', 'http'], true)) {
+        $srv = ['address' => $host, 'port' => $port];
+        if ($user !== '' || $pass !== '') {
+            $srv['users'] = [['user' => $user, 'pass' => $pass]];
+        }
+        $ob['settings'] = ['servers' => [$srv]];
     } else {
         $ob['settings'] = ['vnext' => [['address' => $host, 'port' => $port, 'users' => [['id' => $id, 'security' => $enc ?: 'auto']]]]];
     }
@@ -472,7 +497,9 @@ function normalizeFlatXrayOutbound(array $j): array
             'spiderX'     => (string) ($j['spiderX'] ?? $j['spx'] ?? ''),
         ];
     }
-    $ob['streamSettings'] = $stream;
+    if (!empty($stream['network']) && !(in_array($proto, ['shadowsocks', 'socks', 'http'], true) && $net === 'tcp' && $sec === 'none')) {
+        $ob['streamSettings'] = $stream;
+    }
     return $ob;
 }
 
@@ -3793,21 +3820,40 @@ function importOpenClashYaml(string $yamlText, string $scope = 'full'): array
                 } else {
                     $uri = trim((string) ($item['uri'] ?? ''));
                     if ($uri === '' && isset($item['server'])) {
+                        $protoMapped = $rawType === 'ss' ? 'shadowsocks' : ($rawType === 'socks5' ? 'socks' : $rawType);
+                        $hasTls = array_key_exists('tls', $item) ? !empty($item['tls']) : ($protoMapped === 'trojan');
                         $clashFlat = [
-                            'protocol' => $rawType,
-                            'address'  => (string) $item['server'],
-                            'port'     => (int) ($item['port'] ?? 443),
-                            'id'       => (string) ($item['uuid'] ?? $item['password'] ?? $item['id'] ?? ''),
-                            'network'  => strtolower((string) ($item['network'] ?? 'tcp')),
-                            'security' => !empty($item['reality-opts']) ? 'reality' : (!empty($item['tls']) || $rawType === 'trojan' ? 'tls' : 'none'),
-                            'sni'      => (string) ($item['servername'] ?? $item['sni'] ?? ''),
-                            'fp'       => (string) ($item['client-fingerprint'] ?? ''),
+                            'protocol'      => $protoMapped,
+                            'address'       => (string) $item['server'],
+                            'port'          => (int) ($item['port'] ?? 443),
+                            'id'            => (string) ($item['uuid'] ?? $item['password'] ?? $item['id'] ?? ''),
+                            'username'      => (string) ($item['username'] ?? $item['user'] ?? ''),
+                            'password'      => (string) ($item['password'] ?? $item['pass'] ?? ''),
+                            'network'       => strtolower((string) ($item['network'] ?? 'tcp')),
+                            'security'      => !empty($item['reality-opts']) ? 'reality' : ($hasTls ? 'tls' : 'none'),
+                            'sni'           => (string) ($item['servername'] ?? $item['sni'] ?? ''),
+                            'fp'            => (string) ($item['client-fingerprint'] ?? ''),
                             'allowInsecure' => !empty($item['skip-cert-verify']),
                         ];
+                        if (!empty($item['cipher'])) $clashFlat['cipher'] = (string) $item['cipher'];
+                        if (!empty($item['method'])) $clashFlat['method'] = (string) $item['method'];
+                        if (!empty($item['encryption'])) $clashFlat['encryption'] = (string) $item['encryption'];
+                        elseif ($protoMapped === 'vmess' && !empty($item['cipher'])) $clashFlat['encryption'] = (string) $item['cipher'];
+                        if (!empty($item['alpn'])) $clashFlat['alpn'] = $item['alpn'];
                         if (!empty($item['flow'])) $clashFlat['flow'] = (string) $item['flow'];
                         if (!empty($item['ws-opts']) && is_array($item['ws-opts'])) {
                             if (!empty($item['ws-opts']['path'])) $clashFlat['path'] = (string) $item['ws-opts']['path'];
                             if (!empty($item['ws-opts']['headers']['Host'])) $clashFlat['host'] = (string) $item['ws-opts']['headers']['Host'];
+                        }
+                        if (!empty($item['httpupgrade-opts']) && is_array($item['httpupgrade-opts'])) {
+                            if (!empty($item['httpupgrade-opts']['path'])) $clashFlat['path'] = (string) $item['httpupgrade-opts']['path'];
+                            $huH = $item['httpupgrade-opts']['host'] ?? $item['httpupgrade-opts']['headers']['Host'] ?? '';
+                            if ($huH !== '') $clashFlat['host'] = (string) $huH;
+                        }
+                        if (!empty($item['xhttp-opts']) && is_array($item['xhttp-opts'])) {
+                            if (!empty($item['xhttp-opts']['path'])) $clashFlat['path'] = (string) $item['xhttp-opts']['path'];
+                            $xhH = $item['xhttp-opts']['host'] ?? $item['xhttp-opts']['headers']['Host'] ?? '';
+                            if ($xhH !== '') $clashFlat['host'] = (string) $xhH;
                         }
                         if (!empty($item['grpc-opts']['grpc-service-name'])) {
                             $clashFlat['serviceName'] = (string) $item['grpc-opts']['grpc-service-name'];
@@ -3815,6 +3861,9 @@ function importOpenClashYaml(string $yamlText, string $scope = 'full'): array
                         if (!empty($item['reality-opts']) && is_array($item['reality-opts'])) {
                             $clashFlat['pbk'] = (string) ($item['reality-opts']['public-key'] ?? '');
                             $clashFlat['sid'] = (string) ($item['reality-opts']['short-id'] ?? '');
+                            if (!empty($item['reality-opts']['spider-x'])) {
+                                $clashFlat['spx'] = (string) $item['reality-opts']['spider-x'];
+                            }
                         }
                         $uri = json_encode($clashFlat, JSON_UNESCAPED_SLASHES);
                     }
